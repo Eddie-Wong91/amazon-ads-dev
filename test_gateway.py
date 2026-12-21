@@ -15,9 +15,9 @@ class Gateway(unittest.TestCase):
     def setUp(self):
         self.config = dict(DINGTALK_CHAT_ID="group", DINGTALK_REPLY="1")
         self.db = Sessions(":memory:")
-        self.addCleanup(self.db.db.close)
+        self.addCleanup(self.db.close)
         self.send = Mock(return_value=True)
-        self.ask = patch("main.ask", return_value="answer").start()
+        self.ask = patch("main.ask", return_value=("answer", "tid")).start()
         self.addCleanup(patch.stopall)
 
     def receive(self, text="/ai question", msg="1", **extra):
@@ -40,15 +40,29 @@ class Gateway(unittest.TestCase):
         self.receive(sender_open_dingtalk_id="b")
         self.ask.assert_called_once()
 
-    def test_history(self):
-        for i in range(8):
+    def test_resume_and_reset(self):
+        self.receive()
+        self.assertIsNone(self.ask.call_args.args[1])
+        for i in range(2, 10):
             self.receive(msg=str(i))
-        self.assertEqual(len(self.ask.call_args.args[1]), 6)
-        self.receive(msg="8", sender_open_dingtalk_id="v")
-        self.assertEqual(self.ask.call_args.args[1], [])
-        self.receive("/new", "9")
-        self.assertEqual(self.db.history("group", "u"), [])
-        self.assertTrue(self.db.history("group", "v"))
+            self.assertEqual(self.ask.call_args.args[1], "tid")
+        home = self.ask.call_args.args[2]
+        self.receive(msg="10", sender_open_dingtalk_id="v")
+        self.assertIsNone(self.ask.call_args.args[1])
+        self.assertNotEqual(home, self.ask.call_args.args[2])
+        self.receive("/new", "11")
+        self.assertIsNone(self.db.thread("group", "u"))
+        self.assertEqual(self.db.thread("group", "v"), "tid")
+        self.receive(msg="12")
+        self.assertIsNone(self.ask.call_args.args[1])
+
+    def test_resume_failure_preserves_id(self):
+        self.receive()
+        self.ask.side_effect = RuntimeError("unavailable")
+        with self.assertLogs(level="ERROR"):
+            self.receive(msg="2")
+        self.assertEqual(self.db.thread("group", "u"), "tid")
+        self.assertEqual(self.ask.call_count, 2)
 
     def test_unknown_no_repeat(self):
         self.send.side_effect = TimeoutError()
@@ -56,7 +70,7 @@ class Gateway(unittest.TestCase):
             self.receive()
         self.receive()
         self.send.assert_called_once()
-        self.assertEqual(self.db.history("group", "u"), [])
+        self.assertEqual(self.db.thread("group", "u"), "tid")
         self.assertEqual(self.db.db.execute("SELECT status FROM events").fetchone()[0], "unknown")
 
     def test_persistence(self):
@@ -64,8 +78,11 @@ class Gateway(unittest.TestCase):
             path = Path(tmp) / "sessions.db"
             db = Sessions(path)
             self.assertTrue(db.claim("a", "1"))
-            db.db.close()
+            db.bind("a", "u", "tid")
+            db.close()
             db = Sessions(path)
+            self.assertEqual(db.thread("a", "u"), "tid")
+            self.assertIsNone(db.thread("b", "u"))
             self.assertFalse(db.claim("a", "1"))
             self.assertTrue(db.claim("b", "1"))
             db.db.close()
@@ -76,10 +93,10 @@ class Gateway(unittest.TestCase):
             self.receive()
         self.assertNotIn("secret", str(log.output))
         self.assertNotIn("secret", self.send.call_args.args[-1])
-        self.assertFalse(self.db.history("group", "u"))
+        self.assertFalse(self.db.thread("group", "u"))
 
     def test_mention(self):
-        self.ask.return_value = "<@123> @所有人"
+        self.ask.return_value = ("<@123> @所有人", "tid")
         self.receive()
         self.assertNotIn("@", self.send.call_args.args[-1])
 
@@ -126,7 +143,19 @@ class Gateway(unittest.TestCase):
             run.return_value.returncode = 0
             run.return_value.stdout = json.dumps({"type": "item.completed",
                 "item": {"type": "agent_message", "text": "ok"}}).encode() + b'\n{"type":"turn.completed"}'
-            self.assertEqual(codex_client.ask("question", []), "ok")
+            tid = "01234567-1234-1234-1234-123456789abc"
+            start = json.dumps(dict(type="thread.started", thread_id=tid)).encode()
+            run.return_value.stdout = start + b"\n" + run.return_value.stdout
+            base = Path(tmp) / "isolated"
+            self.assertEqual(codex_client.ask("question", None, base), ("ok", tid))
+            self.assertNotIn("--ephemeral", run.call_args.args[0])
+            codex_client.ask("follow-up", tid, base)
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]),
+                             {"question": "follow-up", "facts": ""})
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("resume")+1], tid)
+            with self.assertRaises(RuntimeError):
+                codex_client.ask("question", "11234567-1234-1234-1234-123456789abc", base)
             env = run.call_args.kwargs["env"]
             self.assertNotIn("PGPASSWORD", env)
             self.assertNotEqual(tmp, env["CODEX_HOME"])
@@ -153,4 +182,4 @@ class Gateway(unittest.TestCase):
             run.return_value.returncode = 0
             run.return_value.stdout = b'{"type":"item.completed","item":{"type":"agent_message","text":"pending"}}'
             with self.assertRaises(RuntimeError):
-                codex_client.ask("question", [])
+                codex_client.ask("question", None, Path(tmp) / "isolated")
