@@ -1,6 +1,5 @@
 import argparse
 from itertools import count
-import json
 import logging
 import re
 
@@ -30,26 +29,27 @@ def handle(event, config, sessions, send):
     reset = text.strip() == "/new"
     if not (match or reset) or not sessions.claim(chat, msg):
         return
-    updated = None
     note = ""
     if reset:
-        updated, answer = [], "已清空本群中你的对话上下文。"
+        sessions.bind(chat, user, None)
+        answer = "下一次提问将开启新的 Codex 会话。"
     elif not match[1] or len(match[1]) > 2000:
         answer = "请发送 /ai 加问题，问题限 2000 字。"
     else:
         question = match[1].strip()
-        history = sessions.history(chat, user)
+        thread = sessions.thread(chat, user)
         try:
             facts, note = lookup(question, config)
-            answer = ask(question, history, json.dumps(facts, ensure_ascii=False, default=str))
+            answer, started = ask(question, thread, sessions.home(chat, user), facts)
+            # The native thread has already advanced, regardless of delivery.
+            sessions.bind(chat, user, started)
             if len(answer) > 1200:
                 answer = answer[:1180] + "…（已截断，请分项追问）"
-            updated = history + [[question, answer]]
         except UsageError as exc:
             answer = str(exc)
         except Exception as exc:
             logging.error("分析失败 %s", type(exc).__name__)
-            answer = "本次分析失败，请检查数据源和模型服务。"
+            answer = "本次分析失败，请检查数据源和模型服务。若会话无法恢复，可用 /new 开始新会话。"
             if question.split()[0] == "竞品" and not note:
                 note = "卖家精灵扣次状态未知，请核实后再试。"
     body = "广告助手 · " + answer + ("\n" + note if note else "")
@@ -60,7 +60,7 @@ def handle(event, config, sessions, send):
         logging.error("回复状态未知 %s", type(exc).__name__)
         delivered = False
     status = "sent" if delivered else "unknown"
-    sessions.finish(chat, msg, status, user, updated if delivered or reset else None)
+    sessions.finish(chat, msg, status)
     logging.info("消息处理结果 %s", status)
 
 
@@ -77,13 +77,16 @@ def main():
         config["DINGTALK_CHAT_ID"] = "demo"
         config["DINGTALK_ALLOWED_USERS"] = ""
         sessions = Sessions(":memory:")
-        for i in count(1):
-            try:
-                line = input("> ")
-            except EOFError:
-                return
-            handle(dict(type=GROUP, conversation_id="demo", sender_open_dingtalk_id="local",
-                        message_id=str(i), content=line), config, sessions, preview)
+        try:
+            for i in count(1):
+                try:
+                    line = input("> ")
+                except EOFError:
+                    return
+                handle(dict(type=GROUP, conversation_id="demo", sender_open_dingtalk_id="local",
+                            message_id=str(i), content=line), config, sessions, preview)
+        finally:
+            sessions.close()
         return
     chat = (config.get("DINGTALK_CHAT_ID") or "").strip()
     if not chat or any(c.isspace() or c == "," for c in chat):
