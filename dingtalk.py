@@ -48,5 +48,6 @@ def reply(config, msg, answer):
     response = json.loads(result.stdout)
     data = response.get("data", response)
     return (response.get("success") is not False
+            and data.get("success") is not False
             and data.get("conversationId", chat) == chat
             and str(data.get("deliveryStatus")).lower() in {"delivered", "success", "sent"})

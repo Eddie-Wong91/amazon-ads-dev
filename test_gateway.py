@@ -52,7 +52,8 @@ class Gateway(unittest.TestCase):
 
     def test_unknown_no_repeat(self):
         self.send.side_effect = TimeoutError()
-        self.receive()
+        with self.assertLogs(level="ERROR"):
+            self.receive()
         self.receive()
         self.send.assert_called_once()
         self.assertEqual(self.db.history("group", "u"), [])
@@ -71,7 +72,9 @@ class Gateway(unittest.TestCase):
 
     def test_no_leak(self):
         self.ask.side_effect = RuntimeError("secret")
-        self.receive()
+        with self.assertLogs(level="ERROR") as log:
+            self.receive()
+        self.assertNotIn("secret", str(log.output))
         self.assertNotIn("secret", self.send.call_args.args[-1])
         self.assertFalse(self.db.history("group", "u"))
 
@@ -129,3 +132,25 @@ class Gateway(unittest.TestCase):
             self.assertNotEqual(tmp, env["CODEX_HOME"])
             self.assertNotIn("question", run.call_args.args[0])
             self.assertIn("read-only", run.call_args.args[0])
+
+    @patch("dingtalk.executable", return_value="dws")
+    @patch("dingtalk.subprocess.Popen")
+    def test_listener(self, popen, exe):
+        proc = popen.return_value.__enter__.return_value
+        proc.stdout = [b"bad json", b"[]", b'{"message_id":"abc"}']
+        stream = dingtalk.listen(self.config)
+        self.assertEqual(next(stream), {"message_id": "abc"})
+        stream.close()
+        args = popen.call_args.args[0]
+        self.assertEqual(args[args.index("--chat-id") + 1], "group")
+        self.assertIn("ndjson", args)
+
+    @patch("codex_client.executable", return_value="codex")
+    @patch("codex_client.subprocess.run")
+    def test_interrupted_turn(self, run, exe):
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", {
+                "OPENAI_API_KEY": "dummy", "CODEX_HOME": tmp}):
+            run.return_value.returncode = 0
+            run.return_value.stdout = b'{"type":"item.completed","item":{"type":"agent_message","text":"pending"}}'
+            with self.assertRaises(RuntimeError):
+                codex_client.ask("question", [])
