@@ -8,7 +8,6 @@ from dotenv import dotenv_values
 from codex_client import ROOT, ask
 import dingtalk
 from session import Sessions
-from sources import UsageError, lookup
 
 GROUP = "user_im_message_receive_group"
 
@@ -39,18 +38,16 @@ def handle(event, config, sessions, send):
         question = match[1].strip()
         thread = sessions.thread(chat, user)
         try:
-            facts, note = lookup(question, config)
-            answer, started = ask(question, thread, sessions.home(chat, user), facts)
+            answer, started, bills = ask(question, thread, sessions.home(chat, user), config)
+            note = "\n".join(bills)
             # The native thread has already advanced, regardless of delivery.
             sessions.bind(chat, user, started)
             if len(answer) > 1200:
                 answer = answer[:1180] + "…（已截断，请分项追问）"
-        except UsageError as exc:
-            answer = str(exc)
         except Exception as exc:
             logging.error("分析失败 %s", type(exc).__name__)
             answer = "本次分析失败，请检查数据源和模型服务。若会话无法恢复，可用 /new 开始新会话。"
-            if question.split()[0] == "竞品" and not note:
+            if config.get("SELLER_ENABLED") == "1" and not note:
                 note = "卖家精灵扣次状态未知，请核实后再试。"
     body = "广告助手 · " + answer + ("\n" + note if note else "")
     body = body.replace("<@", "＜＠").replace("@所有人", "＠所有人")
@@ -71,7 +68,7 @@ def main():
     modes.add_argument("--check", action="store_true", help="预演指定群的 DWS 订阅")
     modes.add_argument("--live", action="store_true", help="启用群监听和引用回复")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", force=True)
     config = dotenv_values(ROOT / ".env", interpolate=False, encoding='utf-8-sig')
     if args.local:
         config["DINGTALK_CHAT_ID"] = "demo"

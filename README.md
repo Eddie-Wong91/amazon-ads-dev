@@ -15,7 +15,7 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 .\.venv\Scripts\python.exe main.py --local
 ```
 
-输入 `/ai 广告转化率如何计算？`，再输入 `/ai 上一条问了哪个指标？`。用 `/new` 清空当前上下文，Ctrl+C 退出。终端模式使用内存映射和临时 Codex 目录，未连接钉钉，显式数据命令仍使用本机配置。
+输入 `/ai 广告转化率如何计算？`，再输入 `/ai 上一条问了哪个指标？`。用 `/new` 清空当前上下文，Ctrl+C 退出。终端模式使用内存映射和临时 Codex 目录，未连接钉钉，启用数据源后仍可能产生 MCP 费用。
 
 ## 群聊联调
 
@@ -35,9 +35,10 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 
 ## 可选业务数据
 
-- 将获准供模型使用的 Markdown 放在 knowledge/。新会话首次加载该目录顶层全部 Markdown。后续轮次只提交当前问题及本次查询摘要，Codex 负责向模型提供上下文。更新知识文件后用 /new 重新加载。不要放入密码、未授权资料或跨群私有数据。Codex 使用隔离的工作目录和独立配置，关闭 shell、插件、多代理及联网搜索，不加载桌面 MCP。网关自行执行下列两类受限查询。
-- `/ai 广告 B000000000 2026-01-01 分析点击和花费` 使用 ADS_ACCOUNT_ID 和 JIEQI_RO_PG* 读取单日数据。仅配置只读数据库账号。部署时将审核过的单条参数化 SELECT 放在 data/daily.sql，依次传入账户、ASIN、日期三个 %s 参数。每次最多返回 20 组，超时 10 秒。先核对报表版本、归因和字段口径，再将结果用于经营决策。
-- `/ai 竞品 US B000000000 分析价格和评分` 需 SELLER_ENABLED=1，读取本机 Codex 配置中 ss_mcp 的 HTTPS URL 和 env_http_headers 对应的环境变量。每条有效命令请求一次 asin_detail，可能扣费，返回服务提供的扣次信息。开启前请限制群成员和使用范围。
-- 普通提问不会自动查库或调用卖家精灵。当前演示不执行广告变更、定时任务或完整日报文件交付。
+- 将获准供模型使用的 Markdown 放在 knowledge/。新会话首次加载该目录顶层全部 Markdown。网关后续只传当前问题。Codex 管理上下文，自行决定是否查询数据。更新知识文件后用 /new 重新加载。模型服务可收到工具结果，勿放入密码、个人信息或未授权资料。
+- `/ai 查一下 B000000000 在美国站 2026-01-01 的广告花费和点击量` 可调用 postgres。配置 JIEQI_RO_PG* 为只读连接，PG_REPORTS 为逗号分隔的 schema.table 列表。表需要符合 postgres_mcp.py 中的广告日报字段约定。留空禁用。设置 ADS_ACCOUNT_ID 可限定单账户，留空允许查询这些报表中该数据库角色可读的全部账户。群的访问范围需与数据权限一致。
+- postgres 使用项目 Python 以 stdio 运行。list_reports 提供维度和指标，query_report 按维度筛选后汇总生产环境已完成的真实报表。查询最多 31 日、100 组、10 秒。指标有效行数和缺失、截断标记用于核对结果。不同报表 ID 可能覆盖同一时期，不可盲目相加。无任意 SQL 入口。
+- `/ai 帮我查一下美国站 B000000000 的竞品价格和评分` 可调用 ss_mcp。配置 SELLER_ENABLED=1 后，读取本机 Codex 配置中 ss_mcp 的 HTTPS URL 和 env_http_headers 对应的环境变量。仅开放 codex_client.py 列出的查询工具。一次提问可能触发多次付费查询，回复附带 CLI 返回的扣次信息。调用中断后请核对服务端账单。
+- 每次启动或 resume 都重建隔离配置。仅对上述白名单内的工具允许自动调用。关闭 shell、插件、多代理及联网搜索。修改 .env 后重启网关。更换授权范围时请隔离旧的会话目录和映射，避免从历史上下文读取此前的数据。
 
 本机 .env、data/、knowledge/、reports/、logs/ 不纳入版本控制。对这些文件设置合适的本机访问权限。
