@@ -8,9 +8,8 @@ import codex_client
 import dingtalk
 import main
 from session import Sessions
-from datetime import date
 import tomllib
-import postgres_mcp as pg
+import readonly_sql as pg
 
 
 class Gateway(unittest.TestCase):
@@ -109,35 +108,42 @@ class Gateway(unittest.TestCase):
         self.assertIn("扣 1 次，剩余 7 次", self.send.call_args.args[-1])
         self.assertEqual(self.ask.call_args.args[0], "查一下美国站竞品")
 
-    @patch.object(pg, "REPORTS", {"demo.daily"})
-    @patch.object(pg, "CONFIG", {"ADS_ACCOUNT_ID": "allowed"})
-    @patch.object(pg, "connect")
-    def test_report_guards(self, connect):
-        day = date(2026, 1, 1)
-        for table, end, metrics, filters in [
-            ("private.table", day, ["clicks"], {}),
-            ("demo.daily", date(2026, 2, 1), ["clicks"], {}),
-            ("demo.daily", day, ["invalid"], {}),
-            ("demo.daily", day, ["clicks"], {"advertiser_account_id": "other"}),
-        ]:
-            self.assertIn("error", pg.query_report(table, day, end, metrics, [], filters))
+    @patch("readonly_sql.psycopg.connect")
+    def test_read_only_guards(self, connect):
+        for script in ("DELETE FROM example", "select 1; select 2", "select 1 into new_table",
+                       "WITH x AS (UPDATE t SET a=1 RETURNING *) SELECT * FROM x",
+                       "SELECT * FROM t FOR UPDATE", "select set_config('a','b',true)",
+                       "BEGIN", "COPY t TO STDOUT", "select from"):
+            with self.subTest(script=script):
+                self.assertIn("error", pg.query({}, script))
         connect.assert_not_called()
 
-    @patch.object(pg, "REPORTS", {"demo.daily"})
-    @patch.object(pg, "CONFIG", {"ADS_ACCOUNT_ID": "specific"})
-    @patch.object(pg, "columns", return_value=pg.DIMENSIONS | pg.METRICS)
-    @patch.object(pg, "connect")
-    def test_report_query(self, connect, columns):
-        conn = connect.return_value.__enter__.return_value
-        conn.execute.return_value.fetchall.return_value = [{}] * 101
-        day = date(2026, 1, 1)
-        search = "kids' shoes"
-        result = pg.query_report("demo.daily", day, day, ["clicks"], [], {"search_term": search})
-        statement, params = conn.execute.call_args.args
-        self.assertNotIn(search, statement.as_string())
-        self.assertEqual(params, (day, day, search, "specific"))
-        self.assertTrue(result["truncated"])
-        self.assertEqual(len(result["rows"]), 100)
+    def test_free_table_selection(self):
+        pg.validate("WITH x AS (SELECT id FROM a.orders) SELECT count(*) FROM x JOIN b.skus USING(id)")
+        pg.validate("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")
+        pg.validate("SELECT ';' AS separator;")
+
+    @patch("codex_client.query")
+    @patch("codex_client.run_turn")
+    def test_sql_resume(self, turn, query):
+        turn.side_effect = [('{"postgres_sql":"select 42"}', "id"), ("done", "id")]
+        query.return_value = {"rows": [[42]]}
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", {
+                "OPENAI_API_KEY":"dummy", "CODEX_HOME":tmp}):
+            config = {"JIEQI_RO_PGDATABASE":"demo"}
+            result = codex_client.ask("question", None, Path(tmp)/"test", config)
+            self.assertEqual(result, ("done","id",[]))
+            query.assert_called_once_with(config, "select 42")
+            self.assertEqual(turn.call_args.args[1], "id")
+            self.assertEqual(json.loads(turn.call_args.args[0])["postgres_result"], query.return_value)
+
+    @patch("codex_client.query", return_value={"rows":[]})
+    @patch("codex_client.run_turn", return_value=('{"postgres_sql":"SELECT 1"}', "id"))
+    def test_limit(self, turn, query):
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", {
+                "OPENAI_API_KEY":"dummy", "CODEX_HOME":tmp}):
+            codex_client.ask("question", None, Path(tmp)/"test", {"JIEQI_RO_PGDATABASE":"demo"})
+            self.assertEqual(query.call_count, codex_client.MAX_QUERIES)
 
     def test_fallback_billing(self):
         item = {"result": {"content": [{"text": '{"billing":{"chargedUnits":2}}'}]}}
@@ -150,8 +156,8 @@ class Gateway(unittest.TestCase):
                 '[mcp_servers.unrelated]\ncommand="other"\n[mcp_servers.ss_mcp]\n'
                 'url="https://example.org/mcp"\nenv_http_headers={key="TEST_KEY"}')
             env = {}
-            raw = codex_client.model_config(path, {"SELLER_ENABLED":"1", "PG_REPORTS":"demo.daily"}, env)
-            self.assertEqual(set(tomllib.loads(raw)["mcp_servers"]), {"postgres","ss_mcp"})
+            raw = codex_client.model_config(path, {"SELLER_ENABLED":"1", "JIEQI_RO_PGDATABASE":"demo"}, env)
+            self.assertEqual(set(tomllib.loads(raw)["mcp_servers"]), {"ss_mcp"})
             self.assertNotIn("private-value", raw)
             self.assertEqual(env["SELLER_HEADER_0"], "private-value")
             self.assertNotIn("mcp_servers", tomllib.loads(codex_client.model_config(path, {}, {})))
