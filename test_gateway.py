@@ -149,6 +149,31 @@ class Gateway(unittest.TestCase):
         item = {"result": {"content": [{"text": '{"billing":{"chargedUnits":2}}'}]}}
         self.assertEqual(codex_client.billing_note(item), "卖家精灵本次扣 2 次")
 
+    def test_markdown_instructions(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for config in ({}, {"JIEQI_RO_PGDATABASE": "demo"}):
+                raw = codex_client.model_config(home, config, {})
+                rules = tomllib.loads(raw)["developer_instructions"]
+                self.assertIn("ss_mcp", rules)
+                self.assertEqual("postgres_sql" in rules, bool(config))
+                self.assertNotIn("<!-- postgres:", rules)
+                self.assertNotIn("{{", rules)
+                if config:
+                    for limit in (pg.MAX_ROWS, pg.MAX_CHARS, codex_client.MAX_QUERIES):
+                        self.assertIn(str(limit), rules)
+
+    def test_instruction_reload(self):
+        with TemporaryDirectory() as tmp, patch.object(codex_client, "ROOT", Path(tmp)):
+            doc = Path(tmp) / "developer_instructions.md"
+            for revision in ("first", "second"):
+                doc.write_text(revision + "<!-- postgres:start -->sql<!-- postgres:end -->",
+                               encoding="utf-8-sig")
+                self.assertEqual(codex_client.developer_instructions({}), revision)
+            doc.write_text("missing markers", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                codex_client.developer_instructions({})
+
     def test_native_config(self):
         with TemporaryDirectory() as tmp, patch.dict("os.environ", {"TEST_KEY": "private-value"}):
             path = Path(tmp)
