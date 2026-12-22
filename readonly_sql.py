@@ -5,8 +5,10 @@ import psycopg
 from pglast import ast, parse_sql, Error
 from pglast.visitors import Visitor
 
-MAX_ROWS = 200
-MAX_CHARS = 32000
+from settings import CHAT
+
+MAX_ROWS = CHAT["sql_max_rows"]
+MAX_CHARS = CHAT["sql_max_chars"]
 
 
 class SelectOnly(Visitor):
@@ -32,7 +34,7 @@ def validate(script):
     SelectOnly()(statements)
 
 
-def query(config, script):
+def query(config, script, limits=CHAT):
     try:
         validate(script)
     except (Error, ValueError):
@@ -42,15 +44,15 @@ def query(config, script):
     try:
         with psycopg.connect(**params, dbname=config["JIEQI_RO_PGDATABASE"],
                              connect_timeout=5, options="-c default_transaction_read_only=on "
-                             "-c statement_timeout=15000 -c lock_timeout=3000") as conn:
+                             f"-c statement_timeout={limits['sql_timeout_seconds'] * 1000} -c lock_timeout=3000") as conn:
             conn.read_only = True
             with conn.transaction(force_rollback=True), conn.cursor(name="analysis_query") as cur:
                 cur.execute(script)
                 rows = []
                 size = 0
-                for row in cur.fetchmany(MAX_ROWS + 1):
+                for row in cur.fetchmany(limits["sql_max_rows"] + 1):
                     size += len(json.dumps(row, ensure_ascii=False, default=str))
-                    if len(rows) == MAX_ROWS or size > MAX_CHARS:
+                    if len(rows) == limits["sql_max_rows"] or size > limits["sql_max_chars"]:
                         return {"columns": [col.name for col in cur.description],
                                 "rows": rows, "truncated": True}
                     rows.append(row)

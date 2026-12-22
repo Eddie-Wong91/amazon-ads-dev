@@ -1,0 +1,22 @@
+[chat]
+max_answer_chars = 900
+max_message_chars = 1200
+max_sql_queries = 8
+sql_max_rows = 200
+sql_max_chars = 32000
+sql_timeout_seconds = 15
+codex_timeout_seconds = 180
+reasoning_effort = "low"
+
+[report]
+max_sql_queries = 30
+sql_max_rows = 500
+sql_max_chars = 60000
+sql_timeout_seconds = 60
+codex_timeout_seconds = 600
+reasoning_effort = "high"
+
+[report.delivery]
+summary_max_chars = 800
+# Only --live publishes. Use "local" for local archives only.
+output_format = "dingtalk_sheet"

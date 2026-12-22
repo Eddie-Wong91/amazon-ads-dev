@@ -133,7 +133,7 @@ class Gateway(unittest.TestCase):
             config = {"JIEQI_RO_PGDATABASE":"demo"}
             result = codex_client.ask("question", None, Path(tmp)/"test", config)
             self.assertEqual(result, ("done","id",[]))
-            query.assert_called_once_with(config, "select 42")
+            query.assert_called_once_with(config, "select 42", codex_client.CHAT)
             self.assertEqual(turn.call_args.args[1], "id")
             self.assertEqual(json.loads(turn.call_args.args[0])["postgres_result"], query.return_value)
 

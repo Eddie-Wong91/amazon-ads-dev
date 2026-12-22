@@ -7,12 +7,15 @@ from dotenv import dotenv_values
 
 from codex_client import ROOT, ask
 import dingtalk
+import daily_report
+from report_delivery import deliver
+from settings import CHAT
 from session import Sessions
 
 GROUP = "user_im_message_receive_group"
 
 
-def handle(event, config, sessions, send):
+def handle(event, config, sessions, send, *, live=False):
     chat = event.get("conversation_id")
     user = event.get("sender_open_dingtalk_id")
     msg = event.get("message_id")
@@ -24,7 +27,7 @@ def handle(event, config, sessions, send):
     allowed = (config.get("DINGTALK_ALLOWED_USERS") or "").strip()
     if allowed and user not in {s.strip() for s in allowed.split(",")}:
         return
-    match = re.fullmatch(r"/ai(?:\s+(.+))?", text.strip(), re.S)
+    match = re.fullmatch(r"/(ai|report)(?:\s+(.+))?", text.strip(), re.S)
     reset = text.strip() == "/new"
     if not (match or reset) or not sessions.claim(chat, msg):
         return
@@ -32,22 +35,31 @@ def handle(event, config, sessions, send):
     if reset:
         sessions.bind(chat, user, None)
         answer = "下一次提问将开启新的 Codex 会话。"
-    elif not match[1] or len(match[1]) > 2000:
+    elif not match[2] and match[1] == "report":
+        answer = "请发送 /report ASIN [YYYY-MM-DD]，可补充站点和账户。"
+    elif not match[2] or len(match[2]) > 2000:
         answer = "请发送 /ai 加问题，问题限 2000 字。"
     else:
-        question = match[1].strip()
+        question = match[2].strip()
+        report = match[1] == "report" or daily_report.is_daily(question)
+        bills = []
         thread = sessions.thread(chat, user)
         try:
-            answer, started, bills = ask(question, thread, sessions.home(chat, user), config)
+            answer, started, bills = ask(question, thread, sessions.home(chat, user), config,
+                                         report=report, bills=bills)
             note = "\n".join(bills)
             # The native thread has already advanced, regardless of delivery.
             sessions.bind(chat, user, started)
-            if len(answer) > 1200:
-                answer = answer[:1180] + "…（已截断，请分项追问）"
+            if report and isinstance(answer, daily_report.Report):
+                answer = deliver(config, answer, live)
+            elif len(answer) > CHAT["max_message_chars"]:
+                answer = answer[:max(0, CHAT["max_message_chars"] - 20)] + "…（已截断，请分项追问）"
         except Exception as exc:
             logging.error("分析失败 %s", type(exc).__name__)
             answer = "本次分析失败，请检查数据源和模型服务。若会话无法恢复，可用 /new 开始新会话。"
-            if config.get("SELLER_ENABLED") == "1" and not note:
+            if bills:
+                note = "\n".join(bills)
+            elif config.get("SELLER_ENABLED") == "1":
                 note = "卖家精灵扣次状态未知，请核实后再试。"
     body = "广告助手 · " + answer + ("\n" + note if note else "")
     body = body.replace("<@", "＜＠").replace("@所有人", "＠所有人")
@@ -97,7 +109,7 @@ def main():
     sessions = Sessions(ROOT / "data/sessions.db")
     try:
         for event in dingtalk.listen(config):
-            handle(event, config, sessions, dingtalk.reply)
+            handle(event, config, sessions, dingtalk.reply, live=True)
     finally:
         sessions.close()
 
