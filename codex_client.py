@@ -145,9 +145,13 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
     repairs = 0
     while True:
         answer, thread_id = run_turn(prompt, thread_id, work, env, bills, limits)
+        parse_error = None
         try:
-            request = json.loads(answer)
-        except ValueError:
+            # Trim only transport artifacts outside the JSON, never SQL or cell contents.
+            request = json.loads(answer.strip(" \t\r\n\ufeff\u200b\u200c\u200d"))
+        except json.JSONDecodeError as exc:
+            reason = "对象结束后有多余内容" if exc.msg == "Extra data" else "格式错误"
+            parse_error = f"JSON 第 {exc.lineno} 行第 {exc.colno} 列{reason}"
             request = None
         if isinstance(request, dict) and set(request) == {"postgres_sql"}:
             if not config or not config.get("JIEQI_RO_PGDATABASE"):
@@ -160,6 +164,8 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
                 logging.info("日报只读查询 %d/%d", limits["max_sql_queries"] - left + 1, limits["max_sql_queries"])
             result = query(config, request["postgres_sql"], limits)
             check_database(result)
+            if not result.get("error"):
+                repairs = 0
             left -= 1
             prompt = json.dumps({"postgres_result": result, "queries_left": left},
                                 ensure_ascii=False, default=str)
@@ -169,14 +175,25 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
         if isinstance(request, dict) and request.get("type") == "clarify" and isinstance(request.get("message"), str):
             return "日报未生成。" + request["message"], thread_id, bills
         try:
+            if parse_error:
+                raise ValueError(parse_error)
             remaining = daily.accept(request)
+            repairs = 0
             logging.info("日报已保存 %d/10 个分析模块", 10 - len(remaining))
         except ValueError as exc:
             repairs += 1
-            if repairs > 2:
-                return "日报未通过完整性校验，未发布。请核对数据后重试。", thread_id, bills
-            prompt = json.dumps({"validation_error": str(exc), "saved_modules": list(daily.tables),
-                                 "retry": "仅重新提交未保存模块，严格遵循日报 JSON 协议。"}, ensure_ascii=False)
+            saved = [k for k in daily_report.SCHEMA if k in daily.tables]
+            missing = [k for k in daily_report.SCHEMA if k not in daily.tables]
+            logging.warning("日报校验失败 %d/3，已保存 %d/10。%s", repairs, len(saved), exc)
+            if repairs >= 3:
+                reason = "模型输出的 JSON 格式错误" if parse_error else "模型输出不符合日报结构要求"
+                return (f"日报未发布。{reason}，连续三次校验失败。已保存 {len(saved)}/10 个模块，"
+                        f"缺少模块 {'、'.join(missing)}。请重新发送日报指令。"), thread_id, bills
+            prompt = json.dumps({"validation_error": str(exc), "saved_modules": saved,
+                                 "remaining_modules": missing, "queries_left": left,
+                                 "retry": "只返回一个完整 JSON 对象，不加说明。若上次是查询，仅重发 postgres_sql 对象。"
+                                          "若是日报，modules 与 summary 应在同一对象内，仅提交未保存模块，可每批一个。"},
+                                ensure_ascii=False)
             continue
         if not remaining:
             return daily, thread_id, bills
