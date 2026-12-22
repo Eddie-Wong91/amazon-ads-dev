@@ -10,6 +10,7 @@ from uuid import UUID
 import tomllib
 
 from readonly_sql import query
+from task_errors import TaskError, check_database, model_error
 from settings import CHAT, REPORT
 import daily_report
 
@@ -151,11 +152,14 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
         if isinstance(request, dict) and set(request) == {"postgres_sql"}:
             if not config or not config.get("JIEQI_RO_PGDATABASE"):
                 return "未配置只读数据库。", thread_id, bills
-            if not left or not isinstance(request["postgres_sql"], str):
-                return "未能完成查询，请缩小范围后重试。", thread_id, bills
+            if not left:
+                return "查询次数已达上限，请缩小分析范围后重试。", thread_id, bills
+            if not isinstance(request["postgres_sql"], str):
+                return "模型生成的查询格式无效，请重新提问。", thread_id, bills
             if report:
                 logging.info("日报只读查询 %d/%d", limits["max_sql_queries"] - left + 1, limits["max_sql_queries"])
             result = query(config, request["postgres_sql"], limits)
+            check_database(result)
             left -= 1
             prompt = json.dumps({"postgres_result": result, "queries_left": left},
                                 ensure_ascii=False, default=str)
@@ -197,15 +201,18 @@ def run_turn(prompt, thread_id, work, env, bills, limits=CHAT):
     started = None
     completed = False
     for line in result.stdout.splitlines():
-        event = json.loads(line)
+        try:
+            event = json.loads(line)
+        except ValueError:
+            raise model_error(line.decode(errors="replace")) from None
         if event["type"] == "thread.started":
             started = str(UUID(event["thread_id"]))
             if thread_id and started != thread_id:
-                raise RuntimeError("Codex did not resume the requested thread")
+                raise TaskError("resume", "Codex 会话恢复失败，请发送 /new 后重试。")
         if event["type"] == "turn.completed":
             completed = True
         if event["type"] in ("turn.failed", "error"):
-            raise RuntimeError("Codex failed")
+            raise model_error(event)
         if event["type"] == "item.completed":
             item = event["item"]
             if item["type"] == "agent_message":
@@ -224,9 +231,9 @@ def run_turn(prompt, thread_id, work, env, bills, limits=CHAT):
                 if item.get("severity") is None and METADATA_FALLBACK.fullmatch(item.get("message") or ""):
                     logging.debug("Codex CLI 未识别模型元数据，已采用默认值。")
                     continue
-                raise RuntimeError("Codex CLI error event")
+                raise model_error(item)
             elif item["type"] != "reasoning":
                 raise RuntimeError("Unexpected tool use")
     if result.returncode or not started or not completed or not answer:
-        raise RuntimeError("No answer")
+        raise model_error(result.stderr.decode(errors="replace") if isinstance(result.stderr, bytes) else "")
     return answer, started
