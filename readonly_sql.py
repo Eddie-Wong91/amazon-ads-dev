@@ -12,6 +12,9 @@ MAX_CHARS = CHAT["sql_max_chars"]
 
 
 class SelectOnly(Visitor):
+    def visit_RangeVar(self, ancestors, node):
+        self.tables.add(node.relname)
+
     def visit_SelectStmt(self, ancestors, node):
         if node.intoClause or node.lockingClause:
             raise ValueError("No SELECT INTO or row locks")
@@ -31,12 +34,25 @@ def validate(script):
     statements = parse_sql(script)
     if len(statements) != 1 or not isinstance(statements[0].stmt, ast.SelectStmt):
         raise ValueError("Expected one SELECT")
-    SelectOnly()(statements)
+    visitor = SelectOnly()
+    visitor.tables = set()
+    visitor(statements)
+    return visitor.tables
 
 
-def query(config, script, limits=CHAT):
+def plan_rows(node):
+    """Return costs and access paths without literal values or full predicates."""
+    yield [node.get(k) for k in ("Node Type", "Relation Name", "Index Name", "Plan Rows", "Total Cost", "Parent Relationship")]
+    for child in node.get("Plans", []):
+        yield from plan_rows(child)
+
+
+def query(config, script, limits=CHAT, *, plan=False, report=False):
     try:
-        validate(script)
+        tables = validate(script)
+        if report and not plan and {"ads_api_search_term_day", "ads_api_target_snapshot"} <= tables:
+            return {"error": "请分查搜索词和否定快照，先按范围聚合候选词，再查生效否定词。",
+                    "action": "split_query"}
     except (Error, ValueError):
         return {"error": "只允许一条只读 SELECT 或 WITH SELECT，请核对语法。"}
     params = {key: config["JIEQI_RO_PG" + key.upper()]
@@ -46,6 +62,19 @@ def query(config, script, limits=CHAT):
                              connect_timeout=5, options="-c default_transaction_read_only=on "
                              f"-c statement_timeout={limits['sql_timeout_seconds'] * 1000} -c lock_timeout=3000") as conn:
             conn.read_only = True
+            if plan:
+                with conn.transaction(force_rollback=True), conn.cursor() as cur:
+                    cur.execute("EXPLAIN (FORMAT JSON) " + script)
+                    nodes = list(plan_rows(cur.fetchone()[0][0]["Plan"]))
+                    rows = []
+                    size = 0
+                    for node in nodes:
+                        size += len(json.dumps(node))
+                        if size > limits["sql_max_chars"] or len(rows) >= limits["sql_max_rows"]:
+                            break
+                        rows.append(node)
+                    return {"columns": ["node", "table", "index", "estimated_rows", "cost", "relationship"],
+                            "rows": rows, "truncated": len(rows) < len(nodes), "plan_only": True}
             with conn.transaction(force_rollback=True), conn.cursor(name="analysis_query") as cur:
                 cur.execute(script)
                 rows = []
