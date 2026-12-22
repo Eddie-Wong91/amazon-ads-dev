@@ -1,5 +1,7 @@
 """Run one isolated Codex turn. Never forward the gateway's environment."""
 import json
+import logging
+import re
 import os
 from pathlib import Path
 import shutil
@@ -151,6 +153,8 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
                 return "未配置只读数据库。", thread_id, bills
             if not left or not isinstance(request["postgres_sql"], str):
                 return "未能完成查询，请缩小范围后重试。", thread_id, bills
+            if report:
+                logging.info("日报只读查询 %d/%d", limits["max_sql_queries"] - left + 1, limits["max_sql_queries"])
             result = query(config, request["postgres_sql"], limits)
             left -= 1
             prompt = json.dumps({"postgres_result": result, "queries_left": left},
@@ -162,6 +166,7 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
             return "日报未生成。" + request["message"], thread_id, bills
         try:
             remaining = daily.accept(request)
+            logging.info("日报已保存 %d/10 个分析模块", 10 - len(remaining))
         except ValueError as exc:
             repairs += 1
             if repairs > 2:
@@ -172,6 +177,13 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
         if not remaining:
             return daily, thread_id, bills
         prompt = json.dumps({"remaining_modules": remaining, "queries_left": left})
+
+
+# CLI 0.154 emits this warning as a severity-less error before turn.started.
+METADATA_FALLBACK = re.compile(
+    r"Model metadata for `[^`\r\n]+` not found\. Defaulting to fallback metadata; "
+    r"this can degrade performance and cause issues\."
+)
 
 
 def run_turn(prompt, thread_id, work, env, bills, limits=CHAT):
@@ -206,8 +218,13 @@ def run_turn(prompt, thread_id, work, env, bills, limits=CHAT):
                     bills.append(billing_note(item))
                 else:
                     raise RuntimeError("Unexpected server")
-            elif item["type"] == "error" and item.get("severity") == "warning":
-                continue
+            elif item["type"] == "error":
+                if item.get("severity") == "warning":
+                    continue
+                if item.get("severity") is None and METADATA_FALLBACK.fullmatch(item.get("message") or ""):
+                    logging.debug("Codex CLI 未识别模型元数据，已采用默认值。")
+                    continue
+                raise RuntimeError("Codex CLI error event")
             elif item["type"] != "reasoning":
                 raise RuntimeError("Unexpected tool use")
     if result.returncode or not started or not completed or not answer:
