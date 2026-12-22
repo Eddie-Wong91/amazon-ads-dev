@@ -22,7 +22,7 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 1. 使用已授权且仅包含测试成员的内部群。将群的 openConversationId 填入 .env 的 DINGTALK_CHAT_ID。多个登录身份时用 DINGTALK_PROFILE 固定一个 profile。
 2. DINGTALK_ALLOWED_USERS 留空允许该群全员提问，也可用英文逗号分隔多个 openDingTalkId。**群内所有人均可看到回复**。DWS 默认过滤本人消息，联调请用群内另一个账号发起。
 3. 运行 `.\.venv\Scripts\python.exe main.py --check` 预演订阅。该操作不会建立长连接或发送消息。
-4. 确认当前账号获准自动回复该群后设 DINGTALK_REPLY=1，运行 `.\.venv\Scripts\python.exe main.py --live`。首次用另一个账号测试普通消息、/ai、连续追问和 /new。服务只响应指定群的命令，使用普通文本引用原消息。更改配置后重启。
+4. 运行 `.\.venv\Scripts\python.exe main.py --live` 即开始监听指定群并自动回复。未设置单个有效群 ID 时，`--check` 和 `--live` 均会在调用 DWS 前退出。首次用另一个账号测试普通消息、/ai、连续追问和 /new。服务只响应指定群的命令，使用普通文本引用原消息。更改配置后重启。
 5. 单实例串行运行，Ctrl+C 停止。DWS 中断后检查登录与订阅权限再重启。按群和消息 ID 去重，投递状态不明时不重发，先核对原群。可在 data/sessions.db 的 events 表检查状态。异常中断可能留下 processing 记录。会话按群和发送人隔离，群消息上限为 2000 字输入，回答超过 1200 字会截断。
 
 ## 会话续接

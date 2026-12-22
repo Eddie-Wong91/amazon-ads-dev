@@ -89,12 +89,17 @@ def main():
     if not chat or any(c.isspace() or c == "," for c in chat):
         parser.error("请在 .env 指定单个 DINGTALK_CHAT_ID。")
     config["DINGTALK_CHAT_ID"] = chat
-    if args.live and config.get("DINGTALK_REPLY") != "1":
-        parser.error("仅在允许群内自动回复后配置 DINGTALK_REPLY=1。")
+    if args.check:
+        dingtalk.check(config)
+        return
+
     (ROOT / "data").mkdir(exist_ok=True)
-    sessions = Sessions(ROOT / "data/sessions.db") if args.live else None
-    for event in dingtalk.listen(config, args.check):
-        handle(event, config, sessions, dingtalk.reply)
+    sessions = Sessions(ROOT / "data/sessions.db")
+    try:
+        for event in dingtalk.listen(config):
+            handle(event, config, sessions, dingtalk.reply)
+    finally:
+        sessions.close()
 
 
 def preview(config, msg, body):
