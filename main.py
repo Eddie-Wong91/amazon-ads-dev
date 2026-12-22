@@ -8,11 +8,38 @@ from dotenv import dotenv_values
 from codex_client import ROOT, ask
 import dingtalk
 import daily_report
+import store_reports
 from report_delivery import deliver
 from settings import CHAT
 from session import Sessions
 
 GROUP = "user_im_message_receive_group"
+
+
+def run_stores(scope, question, config, sessions, chat, user, thread, live, bills):
+    expected = scope["expected"]
+    if scope["mode"] == "combined":
+        scope["comparison"] = store_reports.comparison(config, scope)
+        jobs = [("所有店铺汇总", "跨店汇总")]
+    else:
+        jobs = scope["shops"].items()
+    messages = []
+    for account, name in jobs:
+        task = dict(scope, expected=dict(expected, account=account), label=name)
+        # Reuse the native thread for market context, never replay question history.
+        options = dict(config, SELLER_ENABLED="0") if messages else config
+        try:
+            result, thread, _ = ask(question, thread, sessions.home(chat, user), options,
+                                    report=True, bills=bills, scope=task)
+            sessions.bind(chat, user, thread)
+            if isinstance(result, daily_report.Report):
+                messages.append(deliver(config, result, live))
+            else:
+                messages.append(f"{name} · {result[:180]}")
+        except Exception as exc:
+            logging.error("店铺日报处理失败 %s", type(exc).__name__)
+            messages.append(f"{name} · 未能完成，请检查模型、数据源或交付记录。")
+    return "\n\n".join(messages)
 
 
 def handle(event, config, sessions, send, *, live=False):
@@ -45,15 +72,22 @@ def handle(event, config, sessions, send, *, live=False):
         bills = []
         thread = sessions.thread(chat, user)
         try:
-            answer, started, bills = ask(question, thread, sessions.home(chat, user), config,
-                                         report=report, bills=bills)
+            try:
+                scope = store_reports.scope_for(question) if report else None
+                if scope:
+                    answer = run_stores(scope, question, config, sessions, chat, user, thread, live, bills)
+            except ValueError as exc:
+                answer = "日报未生成。" + str(exc)
+            else:
+                if not scope:
+                    answer, started, bills = ask(question, thread, sessions.home(chat, user), config,
+                                                 report=report, bills=bills)
+                    sessions.bind(chat, user, started)
+                    if report and isinstance(answer, daily_report.Report):
+                        answer = deliver(config, answer, live)
+                    elif len(answer) > CHAT["max_message_chars"]:
+                        answer = answer[:max(0, CHAT["max_message_chars"] - 20)] + "…（已截断，请分项追问）"
             note = "\n".join(bills)
-            # The native thread has already advanced, regardless of delivery.
-            sessions.bind(chat, user, started)
-            if report and isinstance(answer, daily_report.Report):
-                answer = deliver(config, answer, live)
-            elif len(answer) > CHAT["max_message_chars"]:
-                answer = answer[:max(0, CHAT["max_message_chars"] - 20)] + "…（已截断，请分项追问）"
         except Exception as exc:
             logging.error("分析失败 %s", type(exc).__name__)
             answer = "本次分析失败，请检查数据源和模型服务。若会话无法恢复，可用 /new 开始新会话。"

@@ -31,9 +31,13 @@ def is_daily(question):
                 and not re.search(r"(?:不要|无需|不用|不必).{0,6}(?:生成|制作|输出|日报)|如何|怎么|日报模板示例|测试一下格式", question))
 
 
-def prompt(question):
+LABELS = {**SCHEMA, "11": ("店铺横向对比", "")}
+COMPARE = ["店铺", "账户ID", "周期", "覆盖情况", *OVERVIEW[:-1], "销售额"]
+
+
+def prompt(question, scope=None):
     return json.dumps({
-        "task": "daily_report", "request": question,
+        "task": "daily_report", "scope": scope, "request": question,
         "now_utc": datetime.now(timezone.utc).isoformat(),
         "instructions": (ROOT / "report_instructions.md").read_text(encoding="utf-8"),
         "metadata_fields": FIELDS, "summary_limit": DELIVERY["summary_max_chars"],
@@ -79,7 +83,11 @@ def validate_rows(key, rows):
 
 
 class Report:
-    def __init__(self, question):
+    def __init__(self, question, scope=None):
+        self.scope = scope or {}
+        self.columns = COLUMNS.copy()
+        if self.scope.get("mode") == "combined":
+            self.columns["11"] = COMPARE
         self.question = question
         self.meta = {}
         self.tables = {}
@@ -90,6 +98,8 @@ class Report:
         if not isinstance(item, dict) or item.get("type") != "daily_report":
             raise ValueError("请按 daily_report 协议返回 JSON")
         meta = validate_metadata(item.get("metadata", self.meta), self.question)
+        if self.scope and any(meta[k] != v for k, v in self.scope["expected"].items()):
+            raise ValueError("metadata 必须与 scope.expected 完全一致")
         if self.meta and meta != self.meta:
             raise ValueError("续写时不要更改已确认的 metadata")
         parts = item.get("modules")
@@ -103,14 +113,28 @@ class Report:
             if key in self.tables or key in batch:
                 raise ValueError("只提交尚未保存的模块")
             validate_rows(key, part.get("rows"))
-            batch[key] = part["rows"]
+            rows = part["rows"]
+            if "11" in self.columns:
+                if key == "01":
+                    self.apply_totals(rows)
+                elif any(not isinstance(row[0], str) or row[0].split("｜")[0] not in [*self.scope["shops"].values(), "跨店"]
+                         or "｜" not in row[0] for row in rows):
+                    raise ValueError("汇总报告 02–10 每行首列须以 店铺名｜ 或 跨店｜ 开头")
+            batch[key] = rows
         summary = item.get("summary", self.summary)
         if not isinstance(summary, str) or not summary.strip() or len(summary) > DELIVERY["summary_max_chars"]:
             raise ValueError("请提供不超过 summary_limit 的非空摘要")
         self.meta, self.summary = meta, summary.strip()
+        if "11" in self.columns:
+            coverage = self.scope["comparison"]["rows"][len(self.scope["shops"])][3]
+            prefix = f"报告日{coverage}，各周期范围见表11。"
+            if not self.summary.startswith(prefix):
+                self.summary = (prefix + self.summary)[:DELIVERY["summary_max_chars"]]
         self.tables.update(batch)
+        if "11" in self.columns:
+            self.tables["11"] = self.scope["comparison"]["rows"]
         self.directory.mkdir(parents=True, exist_ok=True)
-        record = {"metadata": self.meta, "summary": self.summary, "columns": COLUMNS,
+        record = {"metadata": self.meta, "summary": self.summary, "columns": self.columns,
                   "modules": self.tables, "generated_at": datetime.now(timezone.utc).isoformat()}
         path = self.directory / "report.json"
         tmp = path.with_suffix(".tmp")
@@ -118,12 +142,27 @@ class Report:
         tmp.replace(path)
         return [key for key in SCHEMA if key not in self.tables]
 
+    def apply_totals(self, rows):
+        totals = self.scope["comparison"]["totals"]
+        for i, label in enumerate(OVERVIEW):
+            matches = [r for r in rows if r[0] == label]
+            if len(matches) != 1:
+                raise ValueError("每个概览指标只能出现一次")
+            row = matches[0]
+            row[1] = None  # The comparable source only covers closed days.
+            row[2:8] = [totals[0][i], totals[1][i], totals[2][i], None, totals[3][i], None]
+            if i not in (2, 6, 7, 8):
+                for pos, days in [(5, 3), (7, 7)]:
+                    if row[pos-1] is not None:
+                        row[pos] = round(row[pos-1] / days, 2)
+
     @property
     def title(self):
-        return "广告日报_" + "_".join(self.meta[k] for k in ("marketplace", "asin", "report_date"))
+        label = self.scope["label"] + "_" if self.scope else ""
+        return "广告日报_" + label + "_".join(self.meta[k] for k in ("marketplace", "asin", "report_date"))
 
     def archive(self):
-        if set(self.tables) != set(SCHEMA):
+        if set(self.tables) != set(self.columns):
             raise ValueError("十模块未齐")
         def cells(row, tag):
             return "<tr>" + "".join(f"<{tag}>{escape(str(x)) if x is not None else '—'}</{tag}>"
@@ -151,9 +190,10 @@ class Report:
                 "　".join(escape(f"{label} {self.meta[key]}") for label,key in
                          (("账户","account"),("时区","timezone"),("币种","currency"),("截止","data_cutoff"))),
                 "<br>" + escape(self.meta["attribution"]), f"<p>{escape(self.summary)}</p>",
-                "<nav>" + "".join(f'<a href="#m{k}">{k} {v[0]}</a>' for k,v in SCHEMA.items()) + "</nav>"]
-        for key, (label, _) in SCHEMA.items():
-            html += [f'<h2 id="m{key}">{key} {label}<a href="#top">回到摘要 ↑</a></h2><section><table><thead>', cells(COLUMNS[key], "th"),
+                "<nav>" + "".join(f'<a href="#m{k}">{k} {v[0]}</a>' for k,v in LABELS.items() if k in self.columns) + "</nav>"]
+        for key in self.columns:
+            label = LABELS[key][0]
+            html += [f'<h2 id="m{key}">{key} {label}<a href="#top">回到摘要 ↑</a></h2><section><table><thead>', cells(self.columns[key], "th"),
                      "</thead><tbody>", *(cells(row, "td") for row in self.tables[key]),
                      "</tbody></table></section>"]
         path = self.directory / "report.html"
