@@ -51,7 +51,7 @@ class Stores(unittest.TestCase):
         scope = stores.scope_for(self.question)
         for bad in ({"error": "timeout"}, {"rows": [], "truncated": True}, {"rows": []}):
             query.return_value = bad
-            with self.assertRaises(ValueError):
+            with self.assertRaises(stores.TaskError):
                 stores.comparison(self.cfg, scope)
         query.return_value = {"rows": self.facts}
         comparison = stores.comparison(self.cfg, scope)
@@ -95,6 +95,18 @@ class Stores(unittest.TestCase):
         call.side_effect = fake
         self.assertTrue(delivery.publish(self.cfg, report).endswith("demo"))
 
+    @patch("main.ask")
+    def test_quota_stops_batch(self, ask):
+        ask.side_effect = stores.TaskError("model_quota", "额度已用尽")
+        sessions = Sessions(":memory:")
+        self.addCleanup(sessions.close)
+        scope = stores.scope_for(self.question+"分别分析")
+        with self.assertLogs(level="ERROR"):
+            body = main.run_stores(scope, self.question, self.cfg, sessions, "demo", "u", None, True, [])
+        self.assertIn("额度已用尽", body)
+        self.assertIn("未执行店铺：店1、店2、店3", body)
+        ask.assert_called_once()
+
     @patch("report_delivery.publish")
     @patch("main.ask")
     def test_separate(self, ask, publish):
@@ -118,6 +130,7 @@ class Stores(unittest.TestCase):
         self.assertEqual(ask.call_count, 4)
         self.assertEqual([c.args[3]["SELLER_ENABLED"] for c in ask.call_args_list], ["1","0","0","0"])
         self.assertEqual(publish.call_count, 3)
-        send.assert_called_once()
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("日报任务已受理", send.call_args_list[0].args[2])
         self.assertIn("店2 · 缺少数据", send.call_args.args[2])
         self.assertIn("https://example.org/3", send.call_args.args[2])

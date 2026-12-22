@@ -12,8 +12,26 @@ import store_reports
 from report_delivery import deliver
 from settings import CHAT
 from session import Sessions
+from task_errors import describe
 
 GROUP = "user_im_message_receive_group"
+
+
+def acknowledge(send, config, msg, report):
+    kind = "日报任务" if report else "问题"
+    try:
+        if send(config, msg, f"广告助手 · {kind}已受理，正在处理，请勿重复发送。", receipt=True):
+            logging.info("受理通知已送达")
+            return
+    except Exception as exc:
+        logging.warning("受理通知异常 %s", type(exc).__name__)
+    logging.warning("受理通知送达未确认，继续处理任务")
+
+
+def failure(exc):
+    error = describe(exc)
+    logging.error("任务失败 %s %s", error.code, type(exc).__name__)
+    return error
 
 
 def run_stores(scope, question, config, sessions, chat, user, thread, live, bills):
@@ -24,7 +42,7 @@ def run_stores(scope, question, config, sessions, chat, user, thread, live, bill
     else:
         jobs = scope["shops"].items()
     messages = []
-    for account, name in jobs:
+    for index, (account, name) in enumerate(jobs):
         task = dict(scope, expected=dict(expected, account=account), label=name)
         # Reuse the native thread for market context, never replay question history.
         options = dict(config, SELLER_ENABLED="0") if messages else config
@@ -37,8 +55,13 @@ def run_stores(scope, question, config, sessions, chat, user, thread, live, bill
             else:
                 messages.append(f"{name} · {result[:180]}")
         except Exception as exc:
-            logging.error("店铺日报处理失败 %s", type(exc).__name__)
-            messages.append(f"{name} · 未能完成，请检查模型、数据源或交付记录。")
+            error = failure(exc)
+            messages.append(f"{name} · 日报未完成。{error.message}")
+            if error.code in {"model_quota", "model_auth", "model_rate", "db_connection"}:
+                skipped = list(scope["shops"].values())[index+1:] if scope["mode"] == "separate" else []
+                if skipped:
+                    messages.append("未执行店铺：" + "、".join(skipped))
+                break
     return "\n\n".join(messages)
 
 
@@ -69,17 +92,19 @@ def handle(event, config, sessions, send, *, live=False):
     else:
         question = match[2].strip()
         report = match[1] == "report" or daily_report.is_daily(question)
+        if live:
+            acknowledge(send, config, msg, report)
         bills = []
-        thread = sessions.thread(chat, user)
         try:
+            thread = sessions.thread(chat, user)
             try:
                 scope = store_reports.scope_for(question) if report else None
-                if scope:
-                    answer = run_stores(scope, question, config, sessions, chat, user, thread, live, bills)
             except ValueError as exc:
                 answer = "日报未生成。" + str(exc)
             else:
-                if not scope:
+                if scope:
+                    answer = run_stores(scope, question, config, sessions, chat, user, thread, live, bills)
+                else:
                     answer, started, bills = ask(question, thread, sessions.home(chat, user), config,
                                                  report=report, bills=bills)
                     sessions.bind(chat, user, started)
@@ -87,14 +112,9 @@ def handle(event, config, sessions, send, *, live=False):
                         answer = deliver(config, answer, live)
                     elif len(answer) > CHAT["max_message_chars"]:
                         answer = answer[:max(0, CHAT["max_message_chars"] - 20)] + "…（已截断，请分项追问）"
-            note = "\n".join(bills)
         except Exception as exc:
-            logging.error("分析失败 %s", type(exc).__name__)
-            answer = "本次分析失败，请检查数据源和模型服务。若会话无法恢复，可用 /new 开始新会话。"
-            if bills:
-                note = "\n".join(bills)
-            elif config.get("SELLER_ENABLED") == "1":
-                note = "卖家精灵扣次状态未知，请核实后再试。"
+            answer = ("日报未完成。" if report else "本次分析未完成。") + failure(exc).message
+        note = "\n".join(bills)
     body = "广告助手 · " + answer + ("\n" + note if note else "")
     body = body.replace("<@", "＜＠").replace("@所有人", "＠所有人")
     try:
@@ -104,7 +124,7 @@ def handle(event, config, sessions, send, *, live=False):
         delivered = False
     status = "sent" if delivered else "unknown"
     sessions.finish(chat, msg, status)
-    logging.info("消息处理结果 %s", status)
+    logging.info("最终回复投递状态 %s", status)
 
 
 def main():

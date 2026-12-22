@@ -9,6 +9,7 @@ import dingtalk
 import main
 from session import Sessions
 import tomllib
+import task_errors
 import readonly_sql as pg
 
 
@@ -25,6 +26,43 @@ class Gateway(unittest.TestCase):
         event = dict(type=main.GROUP, conversation_id="group", message_id=msg,
                      sender_open_dingtalk_id="u", content=text)
         main.handle({**event, **extra}, self.config, self.db, self.send)
+
+    def test_receipt_order_and_deduplication(self):
+        event = dict(type=main.GROUP, conversation_id="group", message_id="1",
+                     sender_open_dingtalk_id="u", content="/report B000000001")
+        self.send.side_effect = [TimeoutError(), True]
+        def analyze(*args, **kwargs):
+            self.assertEqual(self.send.call_count, 1)
+            self.assertTrue(self.send.call_args.kwargs["receipt"])
+            return "done", "tid", []
+        self.ask.side_effect = analyze
+        with self.assertLogs(level="WARNING"):
+            for _ in range(2):
+                main.handle(event, self.config, self.db, self.send, live=True)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertIn("done", self.send.call_args.args[2])
+        self.assertEqual(self.db.db.execute("SELECT status FROM events").fetchone()[0], "sent")
+        self.send.side_effect = None
+        for cmd in ("/new", "/report", "/ai"):
+            main.handle(dict(event, content=cmd, message_id=cmd), self.config, self.db, self.send, live=True)
+        self.assertEqual(self.send.call_count, 5)
+
+    def test_quota_feedback(self):
+        self.ask.side_effect = task_errors.model_error({
+            "codex_error_info":"usage_limit_exceeded", "message":"secret try again at 7:29 PM."})
+        with self.assertLogs(level="ERROR") as logs:
+            self.receive("/report B000000001")
+        body = self.send.call_args.args[2]
+        self.assertIn("额度已用尽", body)
+        self.assertIn("7:29 PM", body)
+        self.assertNotIn("secret", body + str(logs.output))
+
+    def test_database_feedback(self):
+        for state, expected in [(None, "db_connection"), ("42501", "db_permission"), ("57014", "db_timeout")]:
+            with self.assertRaises(task_errors.TaskError) as ctx:
+                task_errors.check_database({"error":"secret", "sqlstate":state})
+            self.assertEqual(ctx.exception.code, expected)
+        task_errors.check_database({"error":"unknown column", "sqlstate":"42703"})
 
     def test_route(self):
         self.receive("normal")
@@ -196,6 +234,15 @@ class Gateway(unittest.TestCase):
         self.assertNotIn("a & b", run.call_args.args[0])
         run.return_value.stdout = b'{"data":{"deliveryStatus":"delivered"}}'
         self.assertTrue(dingtalk.reply(self.config, "id", "hello"))
+        def key():
+            args = run.call_args.args[0]
+            return args[args.index("--idempotency-key")+1]
+        final_key = key()
+        dingtalk.reply(self.config, "id", "received", receipt=True)
+        receipt_key = key()
+        self.assertNotEqual(final_key, receipt_key)
+        dingtalk.reply(self.config, "id", "received", receipt=True)
+        self.assertEqual(key(), receipt_key)
         with self.assertRaises(PermissionError):
             dingtalk.reply({"DINGTALK_CHAT_ID": " "}, "id", "hello")
 
@@ -249,6 +296,14 @@ class Gateway(unittest.TestCase):
                 codex_client.ask("question", None, Path(tmp) / "isolated")
 
 class CliCompatibility(unittest.TestCase):
+    @patch("codex_client.subprocess.run")
+    @patch("codex_client.executable", return_value="codex")
+    def test_usage_error_event(self, executable, run):
+        run.return_value.stdout = b'{"type":"turn.failed","error":{"code":"usage_limit_exceeded"}}'
+        with self.assertRaises(task_errors.TaskError) as ctx:
+            codex_client.run_turn("test", None, Path("."), {}, [])
+        self.assertEqual(ctx.exception.code, "model_quota")
+
     @patch("codex_client.subprocess.run")
     @patch("codex_client.executable", return_value="codex")
     def test_metadata_fallback(self, executable, run):
@@ -318,7 +373,9 @@ class Modes(unittest.TestCase):
         with patch("main.ask", return_value=("world", "tid", [])):
             self.start("--live")
         self.listen.assert_called_once()
-        self.reply.assert_called_once_with({"DINGTALK_CHAT_ID": "group"}, "1", "广告助手 · world")
+        self.assertEqual(self.reply.call_count, 2)
+        self.assertIn("问题已受理", self.reply.call_args_list[0].args[2])
+        self.reply.assert_called_with({"DINGTALK_CHAT_ID": "group"}, "1", "广告助手 · world")
 
     def test_invalid_group(self):
         with patch("sys.stderr"), patch("dingtalk.check") as check:

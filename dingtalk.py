@@ -39,17 +39,18 @@ def listen(config):
                 proc.terminate()
 
 
-def reply(config, msg, answer):
+def reply(config, msg, answer, *, receipt=False):
     chat = config["DINGTALK_CHAT_ID"]
     if not chat.strip():
         raise PermissionError("Missing group ID")
-    key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"dws:{chat}:{msg}"))
+    namespace = "dws-receipt" if receipt else "dws"
+    key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{namespace}:{chat}:{msg}"))
     args = command(config) + ["chat", "+messages-reply", "--as", "user",
                               "--group", chat, "--message-id", msg, "--content", "-",
                               "--body-stdin", "--idempotency-key", key, "--wait-delivery",
                               "--yes", "-f", "json"]
     result = subprocess.run(args, input=answer.encode(), capture_output=True,
-                            check=True, timeout=60)
+                            check=True, timeout=10 if receipt else 60)
     response = json.loads(result.stdout)
     data = response.get("data", response)
     return (response.get("success") is not False

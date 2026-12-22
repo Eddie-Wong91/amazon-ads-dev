@@ -5,6 +5,7 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from readonly_sql import query
+from task_errors import TaskError, check_database
 from settings import ROOT, REPORT
 
 
@@ -62,7 +63,7 @@ def scope_for(question):
 
 def comparison(config, scope):
     if not config.get("JIEQI_RO_PGDATABASE"):
-        raise ValueError("汇总日报需要配置只读数据库。")
+        raise TaskError("db_config", "汇总日报需要配置只读数据库。")
     meta, shops = scope["expected"], scope["shops"]
     end = date.fromisoformat(meta["report_date"])
     start = end - timedelta(days=6)
@@ -78,11 +79,12 @@ def comparison(config, scope):
           AND advertised_product_id='{meta["asin"]}' AND profile_id IN ({profiles})
           AND report_date BETWEEN DATE '{start}' AND DATE '{end}'
         GROUP BY profile_id, report_date""", REPORT)
+    check_database(result)
     if result.get("error") or result.get("truncated"):
-        raise ValueError("未取得完整的分店广告数据，请检查数据库或缩小范围。")
+        raise TaskError("db_incomplete", "分店查询结果不完整，请检查数据库或缩小范围。")
     facts = {(p, d): values for p, d, invalid, *values in result["rows"] if not invalid}
     if not any(d == end for p, d in facts):
-        raise ValueError("报告日所有配置店铺均缺少可核验实绩，请更换日期。")
+        raise TaskError("missing_data", "报告日所有配置店铺均缺少可核验实绩，请更换日期。")
     rows, totals = [], []
     for label, offset, length in [("昨日",0,1), ("前日",1,1), ("近3天",0,3), ("近7天",0,7)]:
         days = [end - timedelta(days=i+offset) for i in range(length)]
