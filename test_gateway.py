@@ -248,6 +248,36 @@ class Gateway(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 codex_client.ask("question", None, Path(tmp) / "isolated")
 
+class CliCompatibility(unittest.TestCase):
+    @patch("codex_client.subprocess.run")
+    @patch("codex_client.executable", return_value="codex")
+    def test_metadata_fallback(self, executable, run):
+        tid = "01234567-1234-1234-1234-123456789abc"
+        warning = dict(type="error", message="Model metadata for `demo` not found. "
+                       "Defaulting to fallback metadata; this can degrade performance and cause issues.")
+        sql = '{"postgres_sql":"SELECT 42"}'
+
+        def execute(item, end="turn.completed", code=0):
+            events = [dict(type="thread.started", thread_id=tid), dict(type="item.completed", item=item),
+                      dict(type="turn.started"), dict(type="item.completed", item=dict(type="agent_message",
+                                                                                       text=sql)),
+                      dict(type=end)]
+            run.return_value.stdout = b"\n".join(json.dumps(e).encode() for e in events)
+            run.return_value.returncode = code
+            return codex_client.run_turn("test", tid, Path("."), {}, [])
+
+        with self.assertLogs(level="DEBUG"):
+            self.assertEqual(execute(warning), (sql, tid))
+            for item in [dict(warning, severity="error"), dict(warning, message="permission denied"),
+                         dict(type="command_execution")]:
+                with self.assertRaises(RuntimeError):
+                    execute(item)
+            with self.assertRaises(RuntimeError):
+                execute(warning, end="turn.failed")
+            with self.assertRaises(RuntimeError):
+                execute(warning, code=1)
+
+
 class Modes(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
