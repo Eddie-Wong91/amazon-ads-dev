@@ -113,6 +113,59 @@ def billing_note(item):
     return note
 
 
+class ReportQueries:
+    """Two attempts per failing dimension. All attempts share the report SQL budget."""
+
+    def __init__(self, daily):
+        self.daily = daily
+        self.failed = {}
+        self.blocked = set()
+
+    def execute(self, config, sql, limits, module, plan, left):
+        if module is not None and (not isinstance(module, str) or module not in daily_report.SCHEMA or module == "01"):
+            return {"error": "optional_module 仅适用于 02–10 的辅助数据。核心查询请省略此字段。"}
+        if module in self.blocked:
+            return {"error": "本模块辅助查询已停止。保留已核实数据，标明缺口并继续提交模块。"}
+        previous = self.failed.get(module)
+        normalized = sql.strip().rstrip(";").strip()
+        if not plan and previous and normalized == previous:
+            result = {"error": "禁止重复执行失败的 SQL"}
+        elif plan:
+            result = query(config, sql, limits, plan=True)
+        else:
+            result = query(config, sql, limits, report=True)
+        if result.get("action") == "split_query":
+            return result
+        timeout = result.get("sqlstate") == "57014"
+        permission = result.get("sqlstate") == "42501"
+        if not timeout and not (module and permission):
+            check_database(result)
+        if plan and not result.get("error"):
+            return result
+        if not result.get("error") and not result.get("truncated"):
+            self.failed.pop(module, None)
+            self.daily.query_warnings.pop(module, None)
+            return result
+        if not previous and result.get("sqlstate") in {"42P01", "42703", "42883", "42702", "42803"}:
+            return result
+        if not module and not timeout and not previous:
+            return result  # Let Codex resolve schema or syntax issues normally.
+        reason = "查询超时" if timeout else ("结果被截断" if result.get("truncated") else result["error"])
+        logging.warning("日报查询未完成，模块 %s，原因 %s", module or "核心", reason)
+        if module:
+            self.daily.query_warnings[module] = reason
+        if previous or not left or permission:
+            if not module:
+                raise TaskError("db_timeout", "核心实绩查询超时后仍未取得完整结果，日报未发布。请缩小范围后重试。")
+            self.blocked.add(module)
+            return {"error": reason, "action": "skip_optional", "module": module,
+                    "instruction": "停止本模块辅助查询，标注缺失维度和原因，不推断为零，继续其余模块。"}
+        self.failed[module] = normalized
+        return {"error": reason, "action": "rewrite", "module": module,
+                "instruction": "同一模块仅剩一次改写机会。保持 optional_module，按索引限定范围，拆分查询或先聚合。"
+                               "搜索词与否定词分查，不逐行扫描快照。禁止原样重试。核心实绩无法核实时返回 clarify。"}
+
+
 def ask(question, thread_id, base, config=None, *, report=False, bills=None, scope=None):
     limits = REPORT if report else CHAT
     daily = daily_report.Report(question, scope) if report else None
@@ -143,6 +196,7 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
     bills = [] if bills is None else bills
     left = limits["max_sql_queries"]
     repairs = 0
+    report_queries = ReportQueries(daily) if daily else None
     while True:
         answer, thread_id = run_turn(prompt, thread_id, work, env, bills, limits)
         parse_error = None
@@ -153,7 +207,8 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
             reason = "对象结束后有多余内容" if exc.msg == "Extra data" else "格式错误"
             parse_error = f"JSON 第 {exc.lineno} 行第 {exc.colno} 列{reason}"
             request = None
-        if isinstance(request, dict) and set(request) == {"postgres_sql"}:
+        if isinstance(request, dict) and "postgres_sql" in request and (
+                len(request) == 1 or (report and set(request) <= {"postgres_sql", "optional_module", "plan_only"})):
             if not config or not config.get("JIEQI_RO_PGDATABASE"):
                 return "未配置只读数据库。", thread_id, bills
             if not left:
@@ -161,9 +216,16 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
             if not isinstance(request["postgres_sql"], str):
                 return "模型生成的查询格式无效，请重新提问。", thread_id, bills
             if report:
-                logging.info("日报只读查询 %d/%d", limits["max_sql_queries"] - left + 1, limits["max_sql_queries"])
-            result = query(config, request["postgres_sql"], limits)
-            check_database(result)
+                module = request.get("optional_module")
+                plan = request.get("plan_only", False)
+                if type(plan) is not bool:
+                    return "查询计划参数格式错误，请重试。", thread_id, bills
+                logging.info("日报%s %d/%d", "执行计划" if plan else "只读查询",
+                             limits["max_sql_queries"] - left + 1, limits["max_sql_queries"])
+                result = report_queries.execute(config, request["postgres_sql"], limits, module, plan, left - 1)
+            else:
+                result = query(config, request["postgres_sql"], limits)
+                check_database(result)
             if not result.get("error"):
                 repairs = 0
             left -= 1
@@ -177,6 +239,8 @@ def ask(question, thread_id, base, config=None, *, report=False, bills=None, sco
         try:
             if parse_error:
                 raise ValueError(parse_error)
+            if None in report_queries.failed:
+                raise ValueError("核心查询超时未解决，请改写核心查询或返回 clarify。")
             remaining = daily.accept(request)
             repairs = 0
             logging.info("日报已保存 %d/10 个分析模块", 10 - len(remaining))

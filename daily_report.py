@@ -92,6 +92,7 @@ class Report:
         self.meta = {}
         self.tables = {}
         self.summary = ""
+        self.query_warnings = {}
         self.directory = ROOT / "reports" / uuid4().hex
 
     def accept(self, item):
@@ -113,6 +114,8 @@ class Report:
             if key in self.tables or key in batch:
                 raise ValueError("只提交尚未保存的模块")
             validate_rows(key, part.get("rows"))
+            if key != "01" and (len(part["rows"]) + 2) * len(COLUMNS[key]) > 30000:
+                raise ValueError("请留出一行记录可能的数据缺失说明。")
             rows = part["rows"]
             if "11" in self.columns:
                 if key == "01":
@@ -133,6 +136,14 @@ class Report:
         self.tables.update(batch)
         if "11" in self.columns:
             self.tables["11"] = self.scope["comparison"]["rows"]
+        if self.query_warnings and set(self.tables) == set(self.columns):
+            affected = "、".join(sorted(self.query_warnings))
+            for key, reason in self.query_warnings.items():
+                prefix = "跨店｜" if "11" in self.columns else ""
+                warning = f"{prefix}辅助数据未核实（{reason}），请人工核查，不视为零。"
+                self.tables[key].append([warning] + [None] * (len(self.columns[key]) - 1))
+            notice = f"模块 {affected} 存在未核实的辅助数据，覆盖限制见对应模块。"
+            self.summary = (notice + self.summary)[:DELIVERY["summary_max_chars"]]
         self.directory.mkdir(parents=True, exist_ok=True)
         record = {"metadata": self.meta, "summary": self.summary, "columns": self.columns,
                   "modules": self.tables, "generated_at": datetime.now(timezone.utc).isoformat()}
