@@ -5,7 +5,7 @@ import subprocess
 from urllib.parse import quote
 
 import dingtalk
-from daily_report import COLUMNS, SCHEMA
+from daily_report import COLUMNS, LABELS
 from settings import DELIVERY
 
 
@@ -38,12 +38,12 @@ def objects(data):
 
 
 def tab_name(key):
-    return key + "-" + SCHEMA[key][0]
+    return key + "-" + LABELS[key][0]
 
 
-def creation_args():
+def creation_args(layout=COLUMNS):
     tabs, styles = [], []
-    for key, columns in COLUMNS.items():
+    for key, columns in layout.items():
         name = tab_name(key)
         end = chr(64 + len(columns))
         tabs.append(dict(name=name, columns=columns, data=[["—"] * len(columns)]))
@@ -54,7 +54,7 @@ def creation_args():
                                                         background_color="#D5EEEF")],
                            row_sizes=[dict(range="1:1", type="pixel", size=34)],
                            col_sizes=[dict(range=f"{c}:{c}", type="pixel", size=size)
-                                      for c, size in zip("ABCDEFGHIJ", widths)]))
+                                      for c, size in zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", widths)]))
     return ["sheet", "create-with-data", "--name", "广告分析日报", "--sheets", encode(tabs),
             "--styles", encode({"styles": styles})]
 
@@ -67,7 +67,7 @@ def safe_cell(value):
 
 def publish(config, report):
     group = config["DINGTALK_CHAT_ID"]
-    if not group.strip() or set(report.tables) != set(SCHEMA):
+    if not group.strip() or set(report.tables) != set(report.columns):
         raise ValueError("Invalid group or incomplete report")
     state = report.directory / "delivery.json"
 
@@ -78,7 +78,7 @@ def publish(config, report):
     # A previously attempted creation may already exist remotely.
     with state.open("x", encoding="utf-8") as f:
         f.write(encode({"stage": "creating"}))
-    created = call(config, creation_args(), write=True)
+    created = call(config, creation_args(report.columns), write=True)
     nodes = {obj["nodeId"] for obj in objects(created) if obj.get("nodeId")}
     if len(nodes) != 1:
         raise RuntimeError("Missing or ambiguous workbook ID")
@@ -89,7 +89,7 @@ def publish(config, report):
     call(config, ["drive", "rename", "--node", node, "--name", report.title], write=True)
     tabs = list(objects(call(config, ["sheet", "list", "--node", node])))
     specs = []
-    for key, columns in COLUMNS.items():
+    for key, columns in report.columns.items():
         matches = {s["sheetId"] for s in tabs if s.get("sheetId") and
                    (s.get("name") or s.get("sheetName") or s.get("title")) == tab_name(key)}
         if len(matches) != 1:
@@ -132,7 +132,10 @@ def publish(config, report):
 
 def deliver(config, report, live):
     local = report.archive()
-    text = f"{report.title}\n{report.summary}\n"
+    summary = report.summary
+    if report.scope.get("mode") == "separate" and len(summary) > 150:
+        summary = summary[:150] + "…"
+    text = f"{report.title}\n{summary}\n"
     if not live:
         return text + f"本地完整日报：{local}"
     if DELIVERY["output_format"] == "local":

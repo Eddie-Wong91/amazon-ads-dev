@@ -110,15 +110,15 @@ def billing_note(item):
     return note
 
 
-def ask(question, thread_id, base, config=None, *, report=False, bills=None):
+def ask(question, thread_id, base, config=None, *, report=False, bills=None, scope=None):
     limits = REPORT if report else CHAT
-    daily = daily_report.Report(question) if report else None
+    daily = daily_report.Report(question, scope) if report else None
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     key = os.getenv("OPENAI_API_KEY") or json.loads(
         (home / "auth.json").read_text(encoding="utf-8-sig"))["OPENAI_API_KEY"]
     if not key:
         raise ValueError("API key required")
-    prompt = daily_report.prompt(question) if report else json.dumps({"question": question}, ensure_ascii=False)
+    prompt = daily_report.prompt(question, scope) if report else json.dumps({"question": question}, ensure_ascii=False)
     if not thread_id:
         docs = "\n".join(p.read_text(encoding="utf-8-sig") for p in
                          sorted((ROOT / "knowledge").glob("*.md")))
