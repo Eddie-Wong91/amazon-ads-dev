@@ -92,6 +92,43 @@ class Daily(unittest.TestCase):
         self.assertEqual(json.loads(turn.call_args.args[0])["remaining_modules"][0], "06")
         self.assertEqual(turn.call_args.args[1], "id")
 
+    @patch("codex_client.query")
+    @patch("codex_client.run_turn")
+    def test_recover_between_batches(self, turn, query):
+        data = sample()
+        parts = data.pop("modules")
+        sql = json.dumps({"postgres_sql": "SELECT 'a\u200db'"}, ensure_ascii=False)
+        replies = [sql+"extra", '{"type":"daily_report"},"modules":[]}',
+                   json.dumps(dict(**data, modules=parts[:3])), "bad", "bad",
+                   "\ufeff"+sql+"\u200d\n", "bad", json.dumps(dict(**data, modules=parts[3:]))]
+        turn.side_effect = [(reply, "id") for reply in replies]
+        query.return_value = {"rows": [[1]]}
+        with self.assertLogs(level="WARNING"), patch.dict(
+                "os.environ", {"OPENAI_API_KEY":"dummy", "CODEX_HOME":str(self.home)}):
+            result, _, _ = codex_client.ask("B000000001", None, self.home/"work",
+                                            {"JIEQI_RO_PGDATABASE":"db"}, report=True)
+        query.assert_called_once()
+        self.assertEqual(query.call_args.args[1], "SELECT 'a\u200db'")
+        self.assertEqual(len(result.tables), 10)
+        retry = json.loads(turn.call_args.args[0])
+        self.assertEqual(retry["saved_modules"], ["01", "02", "03"])
+        self.assertIn("04", retry["remaining_modules"])
+
+    @patch("codex_client.query")
+    @patch("codex_client.run_turn")
+    def test_stop_after_three_consecutive_invalid_outputs(self, turn, query):
+        data = sample()
+        data["modules"] = data["modules"][:3]
+        turn.side_effect = [(json.dumps(data), "id")] + [('{"postgres_sql":"SELECT 1"}secret', "id")]*3
+        with self.assertLogs(level="WARNING") as log, patch.dict(
+                "os.environ", {"OPENAI_API_KEY":"dummy", "CODEX_HOME":str(self.home)}):
+            result, _, _ = codex_client.ask("B000000001", None, self.home/"work",
+                                            {"JIEQI_RO_PGDATABASE":"db"}, report=True)
+        self.assertIn("3/10", result)
+        self.assertIn("JSON", result)
+        self.assertNotIn("secret", result+str(log.output))
+        query.assert_not_called()
+
     @patch("report_delivery.publish")
     @patch("main.ask")
     def test_local_and_live(self, ask, publish):
