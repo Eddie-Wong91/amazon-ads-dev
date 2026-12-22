@@ -14,7 +14,7 @@ import readonly_sql as pg
 
 class Gateway(unittest.TestCase):
     def setUp(self):
-        self.config = dict(DINGTALK_CHAT_ID="group", DINGTALK_REPLY="1")
+        self.config = dict(DINGTALK_CHAT_ID="group")
         self.db = Sessions(":memory:")
         self.addCleanup(self.db.close)
         self.send = Mock(return_value=True)
@@ -197,7 +197,7 @@ class Gateway(unittest.TestCase):
         run.return_value.stdout = b'{"data":{"deliveryStatus":"delivered"}}'
         self.assertTrue(dingtalk.reply(self.config, "id", "hello"))
         with self.assertRaises(PermissionError):
-            dingtalk.reply({"DINGTALK_CHAT_ID": "group"}, "id", "hello")
+            dingtalk.reply({"DINGTALK_CHAT_ID": " "}, "id", "hello")
 
     @patch("codex_client.executable", return_value="codex")
     @patch("codex_client.subprocess.run")
@@ -247,3 +247,57 @@ class Gateway(unittest.TestCase):
             run.return_value.stdout = b'{"type":"item.completed","item":{"type":"agent_message","text":"pending"}}'
             with self.assertRaises(RuntimeError):
                 codex_client.ask("question", None, Path(tmp) / "isolated")
+
+class Modes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.addCleanup(patch.stopall)
+        patch.object(main, "ROOT", self.root).start()
+        patch("main.logging.basicConfig").start()
+        self.listen = patch("dingtalk.listen").start()
+        self.reply = patch("dingtalk.reply", return_value=True).start()
+
+    def start(self, mode, group="group"):
+        with patch("sys.argv", ["main.py", mode]), patch(
+            "main.dotenv_values", return_value={"DINGTALK_CHAT_ID": group}
+        ):
+            main.main()
+
+    def test_local_without_group(self):
+        with patch("builtins.input", side_effect=["/new", EOFError]), patch("main.preview") as preview:
+            self.start("--local", "")
+        preview.assert_called_once()
+        self.listen.assert_not_called()
+        self.reply.assert_not_called()
+        self.assertFalse((self.root / "data").exists())
+
+    def test_check_only(self):
+        with patch("dingtalk.executable", return_value="dws"), patch("dingtalk.subprocess.run") as run:
+            self.start("--check")
+        run.assert_called_once()
+        self.assertIn("--dry-run", run.call_args.args[0])
+        self.listen.assert_not_called()
+        self.reply.assert_not_called()
+        self.assertFalse((self.root / "data").exists())
+
+    def test_live_auto_reply(self):
+        self.listen.return_value = [dict(type=main.GROUP, conversation_id="group",
+            sender_open_dingtalk_id="u", message_id="1", content="/ai hello")]
+        with patch("main.ask", return_value=("world", "tid", [])):
+            self.start("--live")
+        self.listen.assert_called_once()
+        self.reply.assert_called_once_with({"DINGTALK_CHAT_ID": "group"}, "1", "广告助手 · world")
+
+    def test_invalid_group(self):
+        with patch("sys.stderr"), patch("dingtalk.check") as check:
+            for mode in ("--live", "--check"):
+                for group in (None, "", "  ", "one,two", "one two"):
+                    with self.assertRaises(SystemExit) as exc:
+                        self.start(mode, group)
+                    self.assertEqual(exc.exception.code, 2)
+        check.assert_not_called()
+        self.listen.assert_not_called()
+        self.reply.assert_not_called()
+        self.assertFalse((self.root / "data").exists())

@@ -1,4 +1,4 @@
-"""DWS group transport. Only a live, explicitly enabled run can send."""
+"""DWS group transport. The gateway sends replies in live mode only."""
 import json
 import subprocess
 import uuid
@@ -13,12 +13,17 @@ def command(config):
     return args
 
 
-def listen(config, check=False):
-    args = command(config) + ["event", "+listen-im", "--kind", "group",
+def subscription(config):
+    return command(config) + ["event", "+listen-im", "--kind", "group",
                               "--chat-id", config["DINGTALK_CHAT_ID"], "-f", "ndjson"]
-    if check:
-        subprocess.run(args + ["--dry-run"], check=True, timeout=45)
-        return
+
+
+def check(config):
+    subprocess.run(subscription(config) + ["--dry-run"], check=True, timeout=45)
+
+
+def listen(config):
+    args = subscription(config)
     with subprocess.Popen(args, stdout=subprocess.PIPE) as proc:
         try:
             for line in proc.stdout:
@@ -36,8 +41,8 @@ def listen(config, check=False):
 
 def reply(config, msg, answer):
     chat = config["DINGTALK_CHAT_ID"]
-    if config.get("DINGTALK_REPLY") != "1" or not chat:
-        raise PermissionError("Replies disabled")
+    if not chat.strip():
+        raise PermissionError("Missing group ID")
     key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"dws:{chat}:{msg}"))
     args = command(config) + ["chat", "+messages-reply", "--as", "user",
                               "--group", chat, "--message-id", msg, "--content", "-",
