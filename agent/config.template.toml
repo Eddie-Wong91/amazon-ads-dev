@@ -1,0 +1,23 @@
+web_search = "disabled"
+sandbox_mode = "workspace-write"
+approval_policy = "never"
+
+[features]
+shell_tool = true
+plugins = false
+shell_snapshot = false
+
+[sandbox_workspace_write]
+network_access = false
+exclude_slash_tmp = true
+exclude_tmpdir_env_var = true
+
+[shell_environment_policy]
+inherit = "core"
+exclude = ["*KEY*", "*TOKEN*", "SELLER_HEADER_*", "*PASSWORD*", "JIEQI_*"]
+
+[windows]
+sandbox = "elevated"
+
+[agents]
+enabled = false

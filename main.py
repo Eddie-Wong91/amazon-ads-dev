@@ -1,17 +1,15 @@
 import argparse
-from itertools import count
 import logging
 import re
+from itertools import count
+from uuid import uuid4
 
 from dotenv import dotenv_values
 
-from codex_client import ROOT, ask
 import dingtalk
-import daily_report
-import store_reports
-from report_delivery import deliver
-from settings import CHAT
+from codex_client import ROOT, ask
 from session import Sessions
+from settings import CHAT
 from task_errors import describe
 
 GROUP = "user_im_message_receive_group"
@@ -34,45 +32,17 @@ def failure(exc):
     return error
 
 
-def run_stores(scope, question, config, sessions, chat, user, thread, live, bills):
-    expected = scope["expected"]
-    if scope["mode"] == "combined":
-        scope["comparison"] = store_reports.comparison(config, scope)
-        jobs = [("所有店铺汇总", "跨店汇总")]
-    else:
-        jobs = scope["shops"].items()
-    messages = []
-    for index, (account, name) in enumerate(jobs):
-        task = dict(scope, expected=dict(expected, account=account), label=name)
-        # Reuse the native thread for market context, never replay question history.
-        options = dict(config, SELLER_ENABLED="0") if messages else config
-        try:
-            result, thread, _ = ask(question, thread, sessions.home(chat, user), options,
-                                    report=True, bills=bills, scope=task)
-            sessions.bind(chat, user, thread)
-            if isinstance(result, daily_report.Report):
-                messages.append(deliver(config, result, live))
-            else:
-                messages.append(f"{name} · {result[:180]}")
-        except Exception as exc:
-            error = failure(exc)
-            messages.append(f"{name} · 日报未完成。{error.message}")
-            if error.code in {"model_quota", "model_auth", "model_rate", "db_connection"}:
-                skipped = list(scope["shops"].values())[index+1:] if scope["mode"] == "separate" else []
-                if skipped:
-                    messages.append("未执行店铺：" + "、".join(skipped))
-                break
-    return "\n\n".join(messages)
-
-
 def handle(event, config, sessions, send, *, live=False):
     chat = event.get("conversation_id")
     user = event.get("sender_open_dingtalk_id")
     msg = event.get("message_id")
     text = event.get("content")
-    if (event.get("type") != GROUP or event.get("forward_messages")
-            or not all(isinstance(v, str) and v.strip() for v in (chat, user, msg, text))
-            or chat != config.get("DINGTALK_CHAT_ID")):
+    if (
+        event.get("type") != GROUP
+        or event.get("forward_messages")
+        or not all(isinstance(v, str) and v.strip() for v in (chat, user, msg, text))
+        or chat != config.get("DINGTALK_CHAT_ID")
+    ):
         return
     allowed = (config.get("DINGTALK_ALLOWED_USERS") or "").strip()
     if allowed and user not in {s.strip() for s in allowed.split(",")}:
@@ -91,29 +61,36 @@ def handle(event, config, sessions, send, *, live=False):
         answer = "请发送 /ai 加问题，问题限 2000 字。"
     else:
         question = match[2].strip()
-        report = match[1] == "report" or daily_report.is_daily(question)
+        request_id = uuid4().hex
+        sessions.task(chat, msg, request_id, "received")
         if live:
-            acknowledge(send, config, msg, report)
+            acknowledge(send, config, msg, match[1] == "report")
         bills = []
+        state = "failed"
         try:
-            thread = sessions.thread(chat, user)
-            try:
-                scope = store_reports.scope_for(question) if report else None
-            except ValueError as exc:
-                answer = "日报未生成。" + str(exc)
-            else:
-                if scope:
-                    answer = run_stores(scope, question, config, sessions, chat, user, thread, live, bills)
-                else:
-                    answer, started, bills = ask(question, thread, sessions.home(chat, user), config,
-                                                 report=report, bills=bills)
-                    sessions.bind(chat, user, started)
-                    if report and isinstance(answer, daily_report.Report):
-                        answer = deliver(config, answer, live)
-                    elif len(answer) > CHAT["max_message_chars"]:
-                        answer = answer[:max(0, CHAT["max_message_chars"] - 20)] + "…（已截断，请分项追问）"
+            sessions.task(chat, msg, request_id, "running")
+            result, started, bills = ask(
+                question,
+                sessions.thread(chat, user),
+                sessions.home(chat, user),
+                config,
+                command=match[1],
+                request_id=request_id,
+                live=live,
+                bills=bills,
+            )
+            sessions.bind(chat, user, started)
+            state, answer = result["status"], result["reply"]
+            answer = re.sub(r"\$(\d[\d,]*(?:\.\d+)?)", r"\1 美元", answer).replace("$", "＄")
+            if len(answer) > CHAT["max_message_chars"]:
+                answer = answer[: CHAT["max_message_chars"] - 20] + "…（已截断，请分项追问）"
+            if result.get("artifacts"):
+                answer += "\n" + "\n".join(result["artifacts"])
         except Exception as exc:
-            answer = ("日报未完成。" if report else "本次分析未完成。") + failure(exc).message
+            answer = "本次任务未完成。" + failure(exc).message
+        finally:
+            sessions.task(chat, msg, request_id, state)
+        logging.info("任务 %s %s", request_id, state)
         note = "\n".join(bills)
     body = "广告助手 · " + answer + ("\n" + note if note else "")
     body = body.replace("<@", "＜＠").replace("@所有人", "＠所有人")
@@ -135,7 +112,7 @@ def main():
     modes.add_argument("--live", action="store_true", help="启用群监听和引用回复")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", force=True)
-    config = dotenv_values(ROOT / ".env", interpolate=False, encoding='utf-8-sig')
+    config = dotenv_values(ROOT / ".env", interpolate=False, encoding="utf-8-sig")
     if args.local:
         config["DINGTALK_CHAT_ID"] = "demo"
         config["DINGTALK_ALLOWED_USERS"] = ""
@@ -146,8 +123,18 @@ def main():
                     line = input("> ")
                 except EOFError:
                     return
-                handle(dict(type=GROUP, conversation_id="demo", sender_open_dingtalk_id="local",
-                            message_id=str(i), content=line), config, sessions, preview)
+                handle(
+                    dict(
+                        type=GROUP,
+                        conversation_id="demo",
+                        sender_open_dingtalk_id="local",
+                        message_id=str(i),
+                        content=line,
+                    ),
+                    config,
+                    sessions,
+                    preview,
+                )
         finally:
             sessions.close()
         return
@@ -162,8 +149,11 @@ def main():
     (ROOT / "data").mkdir(exist_ok=True)
     sessions = Sessions(ROOT / "data/sessions.db")
     try:
-        for event in dingtalk.listen(config):
-            handle(event, config, sessions, dingtalk.reply, live=True)
+        from contextlib import closing
+
+        with closing(dingtalk.listen(config)) as stream:
+            for event in stream:
+                handle(event, config, sessions, dingtalk.reply, live=True)
     finally:
         sessions.close()
 
