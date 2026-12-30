@@ -113,11 +113,11 @@ class Client(Case):
         for title, stage in (("one", "shared"), ("two", "verified")):
             folder = self.root / "output" / title
             folder.mkdir(parents=True)
-            (folder / "delivery.json").write_text(json.dumps(dict(stage=stage, nodeId=title)))
+            (folder / "word_delivery.json").write_text(json.dumps(dict(stage=stage, nodeId=title)))
         for answer in ("bad", json.dumps(dict(status="completed", reply="ok"))):
             result = cli.final_result(answer, self.root, True, True)
             self.assertEqual(result["status"], "partial")
-            self.assertEqual(result["artifacts"], ["one https://alidocs.dingtalk.com/i/nodes/one"])
+            self.assertEqual(result["artifacts"], ["Word one https://alidocs.dingtalk.com/i/nodes/one"])
 
     def test_no_local_path_in_group(self):
         with (

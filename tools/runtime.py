@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -11,14 +12,19 @@ from threading import Thread
 from dotenv import dotenv_values
 
 from settings import DATABASE, ROOT
-from tools import readonly_sql, sheets
+from tools import readonly_sql, report, sheets, word_delivery
+
+DELIVERY_ERRORS = (
+    OSError, ValueError, RuntimeError, subprocess.SubprocessError, TypeError, KeyError, AttributeError
+)
 
 
 class Runtime:
-    def __init__(self, config, directory, live):
+    def __init__(self, config, directory, live, share_sheet=False):
         self.config = config
         self.directory = directory
         self.live = live
+        self.share_sheet = live and share_sheet
         self.remaining = DATABASE["max_sql_queries"]
         self.published = {}
 
@@ -41,6 +47,8 @@ class Runtime:
             sheets.validate(book)
         except ValueError as exc:
             return {"error": str(exc)}
+        except AttributeError:
+            return {"error": "工作表结构错误"}
         title = book["title"]
         if title.casefold() in self.published:
             return {"error": "同名文档已处理，请勿重复创建"}
@@ -51,26 +59,43 @@ class Runtime:
             or folder.resolve().parent != self.directory.resolve() / "output"
         ):
             return {"error": "文档名称无效"}
-        sheets.archive(book, folder)
+        if self.live and request["action"] == "publish" and "document" not in book:
+            return {"error": "请补充 document 生成 Word 主报告。仅保存明细可使用 validate。"}
+        if (folder / "word_delivery.json").exists() or (folder / "delivery.json").exists():
+            return {"error": "已有发布记录，禁止覆盖或再次发布"}
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            charts = report.render(book, folder)
+            sheets.archive(book, folder)
+        except ValueError as exc:
+            return {"error": str(exc)[:200]}
+        except (TypeError, AttributeError, KeyError, OverflowError):
+            return {"error": "报表字段格式错误，请检查 document、blocks、table 和 chart。"}
+        summary = {"charts": charts, "word": "document" in book, "excel": "local"}
         if request["action"] == "validate":
-            return {"status": "validated"}
+            return {"status": "validated", **summary}
         if not self.live:
-            return {"status": "local"}
+            return {"status": "local", **summary}
         self.published[title.casefold()] = None
         try:
-            link = sheets.publish(self.config, book, folder)
-        except Exception:
-            return {"error": "在线写入、内容或权限未确认。已保存本地文件，请勿重复发布。"}
+            link = word_delivery.publish(self.config, folder)
+        except DELIVERY_ERRORS:
+            return {"error": "Word 上传、回读或群权限未确认，文件已保存在本地。请勿重复发布。"}
         self.published[title.casefold()] = link
-        return {"status": "shared", "url": link}
+        if self.share_sheet:
+            try:
+                summary["sheet_url"] = sheets.publish(self.config, book, folder)
+            except DELIVERY_ERRORS:
+                return {"error": "Word 已共享，在线表格交付未确认。请勿重复发布。"}
+        return {"status": "shared", "url": link, **summary}
 
 
-def serve(work, directory, live):
+def serve(work, directory, live, share_sheet=False):
     config = dotenv_values(ROOT / ".env", interpolate=False, encoding="utf-8-sig")
     group = sys.stdin.buffer.readline().decode("utf8").strip()
     if live and (not group or group != config.get("DINGTALK_CHAT_ID")):
         raise SystemExit("Group has changed")
-    runtime = Runtime(config, directory, live)
+    runtime = Runtime(config, directory, live, share_sheet)
 
     # A closed pipe also stops the host if the gateway exits abruptly.
     def watch_parent():
@@ -111,4 +136,5 @@ def serve(work, directory, live):
 
 
 if __name__ == "__main__":
-    serve(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "live")
+    mode = sys.argv[3]
+    serve(Path(sys.argv[1]), Path(sys.argv[2]), mode in ("word", "both"), mode == "both")

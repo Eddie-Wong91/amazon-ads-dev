@@ -175,9 +175,10 @@ def run_turn(prompt, thread_id, work, env, bills, limits=CHAT):
 
 
 @contextmanager
-def tool_process(work, record, group, online):
+def tool_process(work, record, group, online, share_sheet=False):
     """Run the local tools separately; no SQL, workbooks or credentials enter the CLI protocol."""
-    args = [sys.executable, "-m", "tools.runtime", str(work), str(record), "live" if online else "local"]
+    mode = ("both" if share_sheet else "word") if online else "local"
+    args = [sys.executable, "-m", "tools.runtime", str(work), str(record), mode]
     with subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE) as child:
         try:
             child.stdin.write((group + "\n").encode())
@@ -202,13 +203,14 @@ def prepare(work):
     for name in ("knowledge", "tools", "sql", "data", "analysis", "output"):
         (work / name).mkdir()
     shutil.copyfile(ROOT / "agent/AGENTS.md", work / "AGENTS.md")
+    shutil.copyfile(ROOT / "agent/report_format.md", work / "report_format.md")
     for path in (ROOT / "knowledge").glob("*.md"):
         shutil.copyfile(path, work / "knowledge" / path.name)
     for name in ("pg_read.py", "channel.py", "dingtalk_sheet.py"):
         shutil.copyfile(ROOT / "tools" / name, work / "tools" / name)
 
 
-def final_result(answer, record, online, require_document=False):
+def final_result(answer, record, online, require_document=False, share_sheet=False):
     try:
         data = json.loads(answer.strip(" \t\r\n\ufeff\u200b\u200c\u200d"))
     except ValueError:
@@ -216,21 +218,31 @@ def final_result(answer, record, online, require_document=False):
     links = []
     incomplete = False
     for folder in sorted((record / "output").glob("*")):
+        if not any(folder.iterdir()):
+            continue
         if not online:
-            if (folder / "report.html").exists():
-                links.append(str(folder / "report.html"))
+            for filename in ("report.docx", "report.xlsx", "report.html"):
+                if (folder / filename).exists():
+                    links.append(str(folder / filename))
+            if require_document and not (folder / "report.docx").exists():
+                incomplete = True
             continue
-        state = folder / "delivery.json"
-        if not state.exists():
-            incomplete = True
-            continue
-        delivery = json.loads(state.read_text(encoding="utf8"))
-        if delivery["stage"] == "shared":
-            links.append(
-                folder.name + " https://alidocs.dingtalk.com/i/nodes/" + quote(delivery["nodeId"], safe="")
-            )
-        else:
-            incomplete = True
+        states = [("word_delivery.json", "Word ")]
+        if share_sheet:
+            states.append(("delivery.json", "明细表 "))
+        for filename, label in states:
+            state = folder / filename
+            if not state.exists():
+                incomplete = True
+                continue
+            delivery = json.loads(state.read_text(encoding="utf8"))
+            if delivery["stage"] == "shared":
+                links.append(
+                    label + folder.name + " https://alidocs.dingtalk.com/i/nodes/"
+                    + quote(delivery["nodeId"], safe="")
+                )
+            else:
+                incomplete = True
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("reply"), str)
@@ -248,7 +260,10 @@ def final_result(answer, record, online, require_document=False):
     if require_document and not links and data["status"] == "completed":
         incomplete = True
     if incomplete:
-        reply = "报告交付未确认，请核对任务存档，勿重复发布。" + (
+        notice = "报告交付未确认，请核对任务存档，勿重复发布。"
+        if online and share_sheet and links and all(item.startswith("Word ") for item in links):
+            notice = "Word 已共享，在线表格交付未确认，请核对任务存档，勿重复发布。"
+        reply = notice + (
             reply if data["status"] != "completed" else ""
         )
         data["status"] = "partial" if links else "failed"
@@ -297,7 +312,10 @@ def ask(question, thread_id, base, config=None, *, command="ai", request_id=None
     (base / "config.toml").write_text(model_config(home, config, env), encoding="utf8")
     embedded = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe"
     python = config.get("AGENT_PYTHON") or str(embedded if embedded.is_file() else sys.executable)
-    online = live and DELIVERY["output_format"] == "dingtalk_sheet"
+    online = live and DELIVERY["output_format"] == "dingtalk_word" and not re.search(
+        r"(?:^|\s)(?:--local-only|仅本地保存)$", question.strip()
+    )
+    share_sheet = online and bool(re.search(r"(?:^|\s)(?:--share-sheet|同时发布在线表格)$", question.strip()))
     envelope = dict(
         command=command,
         message=question,
@@ -306,16 +324,17 @@ def ask(question, thread_id, base, config=None, *, command="ai", request_id=None
         now_utc=datetime.now(timezone.utc).isoformat(),
         workspace=str(work),
         delivery_mode="current_group_reader" if online else "local",
+        online_sheet=share_sheet,
     )
     try:
-        with tool_process(work, record, config.get("DINGTALK_CHAT_ID") or "", online):
+        with tool_process(work, record, config.get("DINGTALK_CHAT_ID") or "", online, share_sheet):
             answer, started = run_turn(json.dumps(envelope, ensure_ascii=False), thread_id, work, env, bills)
     except (TaskError, subprocess.TimeoutExpired) as exc:
         if not any((record / "output").glob("*/report.json")):
             raise
         logging.warning("任务 %s 摘要异常 %s", request_id, type(exc).__name__)
         answer, started = "", thread_id
-    result = final_result(answer, record, online, command == "report")
+    result = final_result(answer, record, online, command == "report", share_sheet)
     if live and not online and result["artifacts"]:
         result["artifacts"] = [f"仅本机归档，任务编号 {request_id}"]
     return result, started, bills

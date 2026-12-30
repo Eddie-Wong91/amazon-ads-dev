@@ -15,12 +15,13 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def call(config, args, payload=None, *, write=False):
+def call(config, args, payload=None, *, write=False, cwd=None):
     command = dingtalk.command(config) + args + ["-f", "json"]
     if write:
         command.append("--yes")
     proc = subprocess.run(
         command,
+        cwd=cwd,
         input=encode(payload).encode() if payload is not None else None,
         capture_output=True,
         timeout=180,
@@ -28,7 +29,9 @@ def call(config, args, payload=None, *, write=False):
     )
     data = json.loads(proc.stdout)
     if not data or any(
-        obj.get("success") is False
+        obj.get("ok") is False
+        or obj.get("outcome") in ("failed", "unknown", "partial_success")
+        or obj.get("success") is False
         or obj.get("error")
         or obj.get("status") in ("partial_success", "unknown", "failed")
         for obj in objects(data)
@@ -79,6 +82,7 @@ def validate(book):
                 and safe_cell(c) == c
                 for c in cols
             )
+            or len(set(cols)) != len(cols)
         ):
             raise ValueError(f"第 {pos} 张表的表头无效")
         if not isinstance(rows, list) or not rows or (len(rows) + 1) * len(cols) > 30000:
@@ -283,6 +287,13 @@ def publish(config, book, directory):
         if not any(matches_table(o, original) for o in objects(response)):
             raise RuntimeError("Worksheet values unverified")
     checkpoint("verified")
+    share_reader(config, node)
+    checkpoint("shared")
+    return "https://alidocs.dingtalk.com/i/nodes/" + quote(node, safe="")
+
+
+def share_reader(config, node):
+    group = config["DINGTALK_CHAT_ID"]
     members = [{"type": "CONVERSATION", "id": group, "roleId": "READER"}]
     call(config, ["drive", "permission", "add", "--node", node, "--members", encode(members)], write=True)
     private(config, node)
@@ -292,5 +303,3 @@ def publish(config, book, directory):
         for o in objects(permissions)
     ):
         raise RuntimeError("Group permissions unverified")
-    checkpoint("shared")
-    return "https://alidocs.dingtalk.com/i/nodes/" + quote(node, safe="")

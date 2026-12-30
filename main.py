@@ -56,7 +56,7 @@ def handle(event, config, sessions, send, *, live=False):
         sessions.bind(chat, user, None)
         answer = "下一次提问将开启新的 Codex 会话。"
     elif not match[2] and match[1] == "report":
-        answer = "请发送 /report ASIN [YYYY-MM-DD]，可补充站点和账户。"
+        answer = "请发送 /report ASIN [YYYY-MM-DD]，可补充站点和账户。默认仅共享 Word，需在线明细请在末尾加 --share-sheet。"
     elif not match[2] or len(match[2]) > 2000:
         answer = "请发送 /ai 加问题，问题限 2000 字。"
     else:

@@ -1,4 +1,4 @@
-"""Validate, archive and optionally publish a complete workbook."""
+"""Render a Word report with local Excel details and optionally publish authorized outputs."""
 
 import argparse
 import json
