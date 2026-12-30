@@ -13,5 +13,5 @@ for key in ("max_sql_queries", "sql_max_rows", "sql_max_chars", "sql_timeout_sec
         raise ValueError(key)
 if CHAT["max_message_chars"] < 100 or CHAT["codex_timeout_seconds"] < 1:
     raise ValueError("chat limits")
-if DELIVERY["output_format"] not in ("local", "dingtalk_sheet"):
+if DELIVERY["output_format"] not in ("local", "dingtalk_word"):
     raise ValueError("delivery")

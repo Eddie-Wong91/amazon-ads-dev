@@ -10,4 +10,4 @@ sql_max_chars = 1500000
 sql_timeout_seconds = 60
 
 [delivery]
-output_format = "dingtalk_sheet"
+output_format = "dingtalk_word"
