@@ -2,11 +2,13 @@
 
 import math
 import re
+import unicodedata
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
 from docx import Document
+from docx.enum.section import WD_ORIENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -128,15 +130,33 @@ def text(p, value, size=10.5, color="233F52", bold=False):
             run.font.color.rgb = RGBColor.from_string(RED if i % 2 else color)
 
 
+def column_widths(tab, available):
+    """Reserve room for short numeric cells and give wrap space to Chinese labels."""
+
+    def measure(value):
+        plain = str(value).replace("[[", "").replace("]]", "")
+        return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in plain)
+
+    widths = [
+        max(8, min(28, max(measure(v) for v in column))) for column in zip(tab["columns"], *tab["data"][:100])
+    ]
+    total = sum(widths)
+    minimum = Cm(1.4)
+    extra = available - minimum * len(widths)
+    return [minimum + round(extra * width / total) for width in widths]
+
+
 def table(doc, tab):
     columns = tab["columns"]
-    if len(columns) > 10:
-        raise ValueError("Word 表格最多 10 列，请拆表，完整宽表保留在 Excel")
+    if len(columns) > 12:
+        raise ValueError("Word 表格最多 12 列，请按共同标识拆为续表")
+    page = doc.sections[-1]
+    available = page.page_width - page.left_margin - page.right_margin
     grid = doc.add_table(rows=0, cols=len(columns))
     grid.autofit = False
-    widths = [max(8, min(22, max(len(str(v)) for v in vals))) for vals in zip(columns, *tab["data"][:40])]
-    for i, width in enumerate(widths):
-        grid.columns[i].width = Cm(17 * width / sum(widths))
+    for col, width in zip(grid.columns, column_widths(tab, available)):
+        col.width = width
+    size = 8.5 if len(columns) > 10 else 9
     for i, values in enumerate([columns, *tab["data"]]):
         row = grid.add_row()
         props = row._tr.get_or_add_trPr()
@@ -153,16 +173,18 @@ def table(doc, tab):
             p.paragraph_format.keep_with_next = not i
             if isinstance(value, (int, float)):
                 p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            text(p, "—" if value is None else value, 9, "FFFFFF" if not i else NAVY, not i)
+            text(p, "—" if value is None else value, size, "FFFFFF" if not i else NAVY, not i)
     doc.add_paragraph().paragraph_format.line_spacing = Pt(4)
 
 
 def word(book, path):
     doc = Document()
     section = doc.sections[0]
-    section.page_width, section.page_height = Cm(21), Cm(29.7)
-    section.left_margin = section.right_margin = Cm(2)
-    section.top_margin = section.bottom_margin = Cm(2)
+    section.orientation = WD_ORIENT.LANDSCAPE
+    section.page_width, section.page_height = Cm(29.7), Cm(21)
+    section.left_margin = section.right_margin = Cm(1.5)
+    section.top_margin = section.bottom_margin = Cm(1.7)
+    section.header_distance = section.footer_distance = Cm(0.8)
     doc.styles["Normal"].paragraph_format.space_after = Pt(6)
     doc.styles["Normal"].paragraph_format.line_spacing = 1.2
     text(section.header.paragraphs[0], "亚马逊广告运营分析", 9, TEAL, True)
@@ -208,8 +230,9 @@ def word(book, path):
                 if count > 20:
                     raise ValueError("单文档最多 20 幅图")
                 chart = b["chart"]
-                image = doc.add_picture(plot(chart, tabs), width=Cm(16.9))
+                image = doc.add_picture(plot(chart, tabs), width=Cm(21))
                 image._inline.docPr.set("descr", required(chart.get("caption"), "图注"))
+                doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
                 doc.paragraphs[-1].paragraph_format.keep_with_next = True
                 text(doc.add_paragraph(), f"图 {count}  {chart['caption']}", 9, TEAL)
             else:
