@@ -15,7 +15,7 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 - 在 .env 设置单个 DINGTALK_CHAT_ID 和 PostgreSQL 只读账户。DINGTALK_ALLOWED_USERS 为逗号分隔的 sender_open_dingtalk_id，留空允许指定群的全部成员。DINGTALK_PROFILE 可指定 DWS 登录配置。
 - 从 CODEX_HOME 或用户目录 .codex 读取 config.toml 和 auth.json，也支持环境变量 OPENAI_API_KEY。SELLER_ENABLED=1 时须有 HTTPS mcp_servers.ss_mcp 及 env_http_headers 引用的环境变量。按实调用可能扣次。
 - 可用 AGENT_PYTHON 指向沙箱内能运行的独立 python.exe，默认优先使用 Codex 自带 Python。任务脚本只需标准库。网关及工具进程继续使用项目虚拟环境。
-- 从受信任的私有备份恢复 knowledge 目录。入口为 知识库索引.md，配套文件包括 产品档案.md、广告目标配置.md、广告活动目标映射.md、广告数据库表结构及关联关系.md、广告指标计算口径.md、广告数据查询优化指南.md、卖家精灵工具使用说明.md、亚马逊AI广告分析日报模板_V1.3.md 和 钉钉报告交付规范.md。旧模板放在 archive 下。Git 不含业务资料和密钥。
+- 从受信任的私有备份恢复 knowledge 目录。入口为 知识库索引.md，配套文件包括 产品档案.md、广告目标配置.md、广告活动目标映射.md、广告数据库表结构及关联关系.md、广告指标计算口径.md、广告数据查询优化指南.md、卖家精灵工具使用说明.md、知识库索引指定的当前日报模板 和 钉钉报告交付规范.md。旧模板放在 archive 下。Git 不含业务资料和密钥。
 - 只向获准查看同一范围业务数据的可信群开放。建议使用独立 Windows 账户或虚拟机，限制文件读取和数据库授权。工作区沙箱限制写入和 shell 联网，不能保证隔离主机所有可读文件。测试人名单限制发起人，在线报告授权对象仍是整个指定群。
 
 ```powershell
