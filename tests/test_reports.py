@@ -10,6 +10,9 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from docx import Document
+from docx.enum.section import WD_ORIENT
+from docx.oxml.ns import qn
+from docx.shared import Cm
 from openpyxl import load_workbook
 
 import codex_client as cli
@@ -61,6 +64,55 @@ class Reports(TestCase):
         if "list" in args:
             return {"type": "CONVERSATION", "id": "group", "role": "READER"}
         return {}
+
+    def test_landscape_placement_appendix_without_charts(self):
+        columns = [
+            "活动原名",
+            "位置",
+            "曝光",
+            "点击",
+            "CTR",
+            "CPC",
+            "花费",
+            "推广单",
+            "CVR",
+            "CPA",
+            "曝光占比",
+            "点击占比",
+        ]
+        rows = [
+            [f"广告活动-投放组-{n}", "搜索顶部", 100, 5, "5%", 2, 10, 1, "20%", 10, "100%", "100%"]
+            for n in range(238)
+        ]
+        self.book["sheets"] = [{"name": "活动广告位", "columns": columns, "data": rows}]
+        self.book["document"]["sections"] = [{"heading": "附录 A", "blocks": [{"table": "活动广告位"}]}]
+        result = self.runtime.handle(dict(self.request, action="validate"))
+        self.assertEqual(result["charts"], 0)
+        doc = Document(self.folder / "report.docx")
+        page = doc.sections[0]
+        self.assertEqual(page.orientation, WD_ORIENT.LANDSCAPE)
+        self.assertAlmostEqual(page.page_width.cm, 29.7, places=1)
+        self.assertAlmostEqual(page.page_height.cm, 21, places=1)
+        table = doc.tables[0]
+        self.assertEqual(len(table.rows), 239)
+        self.assertEqual(len(table.columns), 12)
+        self.assertEqual(table.rows[-1].cells[0].text, rows[-1][0])
+        self.assertIsNotNone(table.rows[0]._tr.trPr.find(qn("w:tblHeader")))
+        widths = [c.width for c in table.columns]
+        self.assertLess(abs(sum(widths) - (page.page_width - page.left_margin - page.right_margin)), Cm(0.03))
+        self.assertGreater(widths[0], widths[3])
+        self.assertFalse((self.folder / "word_delivery.json").exists())
+
+    def test_oversized_word_table_cannot_publish(self):
+        self.book["document"]["sections"] = [
+            {
+                "heading": "宽表",
+                "blocks": [{"table": {"columns": [f"列{i}" for i in range(13)], "data": [list(range(13))]}}],
+            }
+        ]
+        with patch("tools.sheets.call") as call:
+            self.assertIn("12 列", self.runtime.handle(self.request)["error"])
+            call.assert_not_called()
 
     def test_render_local_process(self):
         work = self.root / "work"

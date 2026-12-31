@@ -207,7 +207,13 @@ class Gateway(unittest.TestCase):
             )
             env = {}
             raw = codex_client.model_config(path, {"SELLER_ENABLED": "1", "JIEQI_RO_PGDATABASE": "demo"}, env)
-            self.assertEqual(set(tomllib.loads(raw)["mcp_servers"]), {"ss_mcp"})
+            config = tomllib.loads(raw)
+            self.assertEqual(set(config["mcp_servers"]), {"ss_mcp"})
+            self.assertIn("外部市场数据自主验证规则.md", config["developer_instructions"])
+            allowed = config["mcp_servers"]["ss_mcp"]["enabled_tools"]
+            self.assertCountEqual(allowed, codex_client.SELLER_TOOLS)
+            self.assertTrue({"keyword_aba_trend", "asin_detail", "keepa_trend"} <= set(allowed))
+            self.assertNotIn("external_call", allowed)
             self.assertNotIn("private-value", raw)
             self.assertEqual(env["SELLER_HEADER_0"], "private-value")
             self.assertNotIn("mcp_servers", tomllib.loads(codex_client.model_config(path, {}, {})))
